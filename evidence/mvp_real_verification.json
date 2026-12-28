@@ -1,0 +1,119 @@
+{
+  "timestamp": "2026-12-28T15:53:23.796Z",
+  "environment": {
+    "macos": "26.4.1",
+    "voicedesk_binary": "/Users/pony/work/tools/VoiceDesk/build/VoiceDesk.app/Contents/MacOS/VoiceDesk",
+    "verifier_method": "Independent read-only AX window dump (--dump-ax-window) + bridge mock session ledger; no AppleScript",
+    "tcc_speech_note": "Voice transcription itself NOT exercised here (system Dictation off in Phase 0A); text prompts/bridge delivery and real AX execution verified separately"
+  },
+  "bridge_delivery": {
+    "socket_mode": "0600",
+    "first_prompt_ok": true,
+    "retry_ok": true,
+    "transcript_count_after_duplicate_requestId": 1,
+    "alpha_pre_execute_allowed_next_called": true,
+    "beta_pre_execute_denied_kind": "deny",
+    "beta_pre_execute_denied_code": "DENIED"
+  },
+  "textedit": {
+    "positive_fill": {
+      "act_isError": false,
+      "report": {
+        "completed": 4,
+        "effect": "verified",
+        "last_dispatched_step": 3,
+        "rev": 2,
+        "status": "completed"
+      },
+      "act_wall_ms": 57.2,
+      "independent_ax_value_matched": true,
+      "observed_textarea_count": 1
+    },
+    "anti_overwrite": {
+      "report": {
+        "code": "DENIED",
+        "completed": 2,
+        "detail": "Field already contains a different non-empty draft; refusing to overwrite",
+        "effect": "none",
+        "failed_step": 3,
+        "rev": 2,
+        "status": "blocked"
+      },
+      "independent_content_unchanged": true
+    }
+  },
+  "edge_instant_search": {
+    "act_isError": false,
+    "report": {
+      "completed": 5,
+      "effect": "verified",
+      "last_dispatched_step": 3,
+      "rev": 2,
+      "status": "completed"
+    },
+    "act_wall_ms": 337.6,
+    "independent_result_present": true,
+    "independent_query_trigger_count_is_1": true
+  },
+  "edge_explicit_submit": {
+    "first_act_isError": false,
+    "first_report": {
+      "completed": 8,
+      "effect": "verified",
+      "last_dispatched_step": 7,
+      "rev": 3,
+      "status": "completed"
+    },
+    "first_act_wall_ms": 365.4,
+    "independent_result_present": true,
+    "independent_submit_count_is_1": true,
+    "duplicate_submit_attempt_report": {
+      "completed": 8,
+      "effect": "none",
+      "rev": 3,
+      "status": "completed"
+    },
+    "independent_submit_count_still_1_after_retry": true
+  },
+  "cancellation_and_disconnect": {
+    "out_of_band_cancel": {
+      "gate_close_latency_ms": 0.001417,
+      "client_observed_wakeup_ms": 0.3,
+      "report": {
+        "code": "CANCELLED",
+        "completed": 0,
+        "detail": "Cancelled during await at step 1; no further steps dispatched",
+        "effect": "none",
+        "failed_step": 1,
+        "rev": 1,
+        "status": "cancelled"
+      }
+    },
+    "disconnect_to_stop": {
+      "gate_after_drop": {
+        "lastStopReason": "control_channel_disconnected",
+        "generation": 10,
+        "isDispatchOpen": false,
+        "lastCloseLatencyMs": 0.0005
+      },
+      "post_drop_write_isError": true,
+      "post_drop_report": {
+        "code": "CANCELLED",
+        "completed": 0,
+        "detail": "No active session-bound task lease; refusing unverified MCP execution",
+        "effect": "none",
+        "failed_step": 1,
+        "rev": 1,
+        "status": "blocked"
+      }
+    }
+  },
+  "passed": true,
+  "failures": [],
+  "whitelist_unleased_window_denied": true,
+  "local_http_request_log": [
+    "/instant",
+    "/submit"
+  ],
+  "external_dns_blocked_by": "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "VoiceDesk session and desktop bridge",
+    "description": "Connects the local VoiceDesk.app to a bound DSH session and a leased desktop window. Open VoiceDesk.app, pick the target session and window, then click Reconnect / load sessions or deliver a transcript. Only sessions holding the active VoiceDesk lease may call mcp__skydive__* tools. Limitations: writes are restricted to non-sensitive empty fields in the focused leased window; search submit uses an associated button press only (never simulated Enter or clipboard). Turning this bundle off closes the bridge socket, removes session binding and disconnects MCP. Final transcript text is sent into the selected DSH model conversation."
+  }
+}

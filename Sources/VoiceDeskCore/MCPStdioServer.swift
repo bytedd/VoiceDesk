@@ -1,29 +1,42 @@
+import CoreGraphics
 import Foundation
 import os
 
 public struct MCPServerOptions: Sendable {
+    public let stage: ExecutionStage
     public let ptcCompatibleSchema: Bool
     public let includeVisualInspect: Bool
     public let enableSimulationScope: Bool
 
     public init(
+        stage: ExecutionStage = .p1,
         ptcCompatibleSchema: Bool = false,
         includeVisualInspect: Bool = false,
         enableSimulationScope: Bool = false
     ) {
+        self.stage = stage
         self.ptcCompatibleSchema = ptcCompatibleSchema
-        self.includeVisualInspect = includeVisualInspect
+        self.includeVisualInspect = includeVisualInspect || (stage >= .p3)
         self.enableSimulationScope = enableSimulationScope
     }
 }
 
-/// Zero-side-effect stdio JSON-RPC 2.0 MCP server implementing Appendix A2/A3/A4/C2.
+/// Zero-side-effect stdio JSON-RPC 2.0 MCP server implementing Skydive Lite V2.2 (Execution Contract v0.5 · Phase 1–3).
+/// - Strict capability gating (`p1_safe` / `p2_side_effect` / `p3_vision`): unenabled stage features return `DENIED`.
 /// - Does NOT open microphone, capture screen, or trigger permission dialogs on probe/discovery.
 /// - Writes strictly JSON-RPC frames to stdout; redacted diagnostics only to stderr.
 /// - Responds to both MCP `notifications/cancelled` and out-of-band `LocalControlServer` / `CancellationGate`.
 public final class MCPStdioServer: Sendable {
     private let gate: CancellationGate
     private let options: MCPServerOptions
+    private let scopeStore: ScopeStore
+    private let visualHandleStore: VisualHandleStore
+    private let overlayTracker: ExecutionOverlayTracker
+    private let liveBackend: LiveAXBackend
+    private let planExecutor: PlanExecutor
+    private let customBackend: ExecutionBackend?
+    private let ocrProvider: (@Sendable (CGImage) throws -> [OCRTextLine])?
+    private let windowLookup: (@Sendable (Int) -> (pid: pid_t, box: AXElementBox?)?)?
     private let writeLock = NSLock()
     private let inFlightRequests = OSAllocatedUnfairLock<[String: @Sendable () -> Void]>(initialState: [:])
     private let selectedScopes = OSAllocatedUnfairLock<[String: (windowId: Int, rev: Int)]>(initialState: [:])
@@ -36,22 +49,51 @@ public final class MCPStdioServer: Sendable {
         "2024-11-05"
     ]
 
-    public init(gate: CancellationGate, options: MCPServerOptions = MCPServerOptions()) {
+    public init(
+        gate: CancellationGate,
+        options: MCPServerOptions = MCPServerOptions(),
+        scopeStore: ScopeStore? = nil,
+        visualHandleStore: VisualHandleStore? = nil,
+        overlayTracker: ExecutionOverlayTracker? = nil,
+        backend: ExecutionBackend? = nil,
+        confirmationLedger: SideEffectConfirmationLedger? = nil,
+        ocrProvider: (@Sendable (CGImage) throws -> [OCRTextLine])? = nil,
+        windowLookup: (@Sendable (Int) -> (pid: pid_t, box: AXElementBox?)?)? = nil
+    ) {
         self.gate = gate
         self.options = options
+        let store = scopeStore ?? ScopeStore()
+        let vStore = visualHandleStore ?? VisualHandleStore()
+        let tracker = overlayTracker ?? ExecutionOverlayTracker()
+        self.scopeStore = store
+        self.visualHandleStore = vStore
+        self.overlayTracker = tracker
+        self.liveBackend = LiveAXBackend(scopeStore: store)
+        self.customBackend = backend
+        self.ocrProvider = ocrProvider
+        self.windowLookup = windowLookup
+        self.planExecutor = PlanExecutor(
+            gate: gate,
+            scopeStore: store,
+            backend: backend ?? self.liveBackend,
+            confirmationLedger: confirmationLedger,
+            visualHandleStore: vStore,
+            overlayTracker: tracker,
+            stage: options.stage
+        )
     }
 
     /// Runs the blocking stdin JSON-RPC loop until EOF.
     public func runStdioLoop() {
         setvbuf(stdout, nil, _IOLBF, 0)
-        logStderr("mcp-stdio started pid=\(getpid()) ptcSchema=\(options.ptcCompatibleSchema)")
+        logStderr("mcp-stdio started pid=\(getpid()) stage=\(options.stage.capabilityName) ptcSchema=\(options.ptcCompatibleSchema)")
 
         while let line = readLine(strippingNewline: true) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
             handleRawLine(trimmed)
         }
-        // Stdin EOF: trip cancellation gate immediately so no lingering work dispatches after DSH disconnects.
+        overlayTracker.clear()
         _ = gate.trip(reason: .controlChannelDisconnected)
         logStderr("mcp-stdio exiting on stdin EOF pid=\(getpid())")
     }
@@ -89,7 +131,6 @@ public final class MCPStdioServer: Sendable {
         let idVal = obj["id"]
         let params = obj["params"]
 
-        // Notifications have no `id`
         if idVal == nil {
             handleNotification(method: method, params: params)
             return
@@ -105,11 +146,17 @@ public final class MCPStdioServer: Sendable {
                 "capabilities": .object([
                     "tools": .object([
                         "listChanged": .bool(false)
+                    ]),
+                    "skydive": .object([
+                        "stage": .string(options.stage.capabilityName),
+                        "p1_safe": .bool(true),
+                        "p2_side_effect": .bool(options.stage >= .p2),
+                        "p3_vision": .bool(options.stage >= .p3 || options.includeVisualInspect)
                     ])
                 ]),
                 "serverInfo": .object([
                     "name": .string("skydive-lite-voicedesk"),
-                    "version": .string("0.4.0-phase0")
+                    "version": .string("0.5.0-v2.2")
                 ])
             ])
             sendResult(id: reqId, result: result, sendLine: sendLine)
@@ -120,6 +167,7 @@ public final class MCPStdioServer: Sendable {
         case "tools/list":
             do {
                 let tools = try ProtocolSchema.toolsList(
+                    stage: options.stage,
                     includeVisualInspect: options.includeVisualInspect,
                     ptcCompatible: options.ptcCompatibleSchema
                 )
@@ -129,8 +177,6 @@ public final class MCPStdioServer: Sendable {
             }
 
         case "tools/call":
-            // Execute asynchronously on a worker queue so stdin remains non-blocking and can process
-            // `notifications/cancelled` while a tool call is awaiting!
             let idKey = requestIdKey(reqId)
             let serverRef = self
             DispatchQueue.global(qos: .userInitiated).async { @Sendable in
@@ -201,6 +247,7 @@ public final class MCPStdioServer: Sendable {
         case "act":
             let toolResult = handleAct(
                 args: args,
+                planId: "mcp|\(idKey)",
                 isRequestCancelled: { requestCancelled.withLock { $0 } },
                 onRegisterRequestCancel: { cb in
                     let fireImmediately = requestCancelled.withLock { $0 }
@@ -211,6 +258,10 @@ public final class MCPStdioServer: Sendable {
                     }
                 }
             )
+            sendResult(id: reqId, result: toolResult, sendLine: sendLine)
+
+        case "inspect_region":
+            let toolResult = handleInspectRegion(args: args)
             sendResult(id: reqId, result: toolResult, sendLine: sendLine)
 
         default:
@@ -245,13 +296,13 @@ public final class MCPStdioServer: Sendable {
             let snap = gate.snapshot()
             let windows = AXProbe.listStandardWindows(limit: 16)
             var items: [JSONValue] = []
-            // Only return windows explicitly authorized in the active lease (or empty when unleased, per A1.2 & A3).
             if let leaseTask = snap.activeLeaseTaskId {
                 for w in windows {
-                    if case .success(let lease) = checkReadWindowAuthorized(windowId: w.windowId) {
+                    if case .success(let lease) = gate.authorizeRead(windowId: w.windowId) {
                         items.append(.object([
                             "window": .string(w.alias),
                             "owner": .string(w.ownerName),
+                            "pid": .int(Int(w.ownerPid)),
                             "session": .string(lease.sessionId),
                             "task": .string(leaseTask)
                         ]))
@@ -270,8 +321,14 @@ public final class MCPStdioServer: Sendable {
             ]))
 
         case "select":
-            guard obj.count == 2,
-                  let winAlias = obj["window"]?.stringValue,
+            let allowedKeys: Set<String> = ["op", "window", "access"]
+            for k in obj.keys where !allowedKeys.contains(k) {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                    "message": .string("unexpected property '\(k)' in app_control(select)")
+                ]))
+            }
+            guard let winAlias = obj["window"]?.stringValue,
                   !winAlias.isEmpty,
                   winAlias.count <= 64 else {
                 return makeMCPToolJSON(isError: true, value: .object([
@@ -279,27 +336,82 @@ public final class MCPStdioServer: Sendable {
                     "message": .string("app_control(select) requires window (1..64 chars)")
                 ]))
             }
+            let accessMode: ScopeAccessMode
+            if let rawAccess = obj["access"] {
+                guard let accessStr = rawAccess.stringValue,
+                      let parsed = ScopeAccessMode(rawValue: accessStr) else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                        "message": .string("app_control(select) access must be 'read' or 'write'")
+                    ]))
+                }
+                accessMode = parsed
+            } else {
+                accessMode = .write
+            }
+
             if options.enableSimulationScope && winAlias == "win_sim" {
                 let scopeId = "w_sim_1"
                 selectedScopes.withLock { $0[scopeId] = (windowId: -999, rev: 1) }
                 return makeMCPToolJSON(isError: false, value: .object([
                     "scope": .string(scopeId),
-                    "rev": .int(1)
+                    "rev": .int(1),
+                    "access": .string(accessMode.rawValue)
                 ]))
             }
             guard winAlias.hasPrefix("win_"),
-                  let winId = Int(winAlias.dropFirst(4)),
-                  case .success = checkReadWindowAuthorized(windowId: winId) else {
+                  let winId = Int(winAlias.dropFirst(4)) else {
                 return makeMCPToolJSON(isError: true, value: .object([
-                    "code": .string(ExecutionErrorCode.denied.rawValue),
-                    "message": .string("Window '\(winAlias)' is not authorized for the current bound session")
+                    "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                    "message": .string("Window alias must be 'win_<id>'")
                 ]))
             }
-            let scopeId = "w_\(UUID().uuidString.prefix(8))"
-            selectedScopes.withLock { $0[scopeId] = (windowId: winId, rev: 1) }
+            guard case .success = gate.authorizeRead(windowId: winId) else {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.denied.rawValue),
+                    "message": .string("Window '\(winAlias)' is not in the active lease window whitelist")
+                ]))
+            }
+
+            let resolvedPid: pid_t
+            let resolvedBox: AXElementBox?
+            if let windowLookup {
+                guard let found = windowLookup(winId) else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.notFound.rawValue),
+                        "message": .string("Window alias not found")
+                    ]))
+                }
+                resolvedPid = found.pid
+                resolvedBox = found.box
+            } else {
+                guard AXProbe.isAccessibilityTrusted() else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.denied.rawValue),
+                        "message": .string("Accessibility permission is not granted")
+                    ]))
+                }
+                guard let summary = AXProbe.listStandardWindows(limit: 200).first(where: { $0.windowId == winId }) else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.notFound.rawValue),
+                        "message": .string("Window no longer on screen")
+                    ]))
+                }
+                resolvedPid = summary.ownerPid
+                resolvedBox = liveBackend.resolveWindowElement(windowId: winId, pid: summary.ownerPid)
+                guard resolvedBox != nil else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.insufficientEvidence.rawValue),
+                        "message": .string("Could not resolve AX window element matching selected window id")
+                    ]))
+                }
+            }
+
+            let rec = scopeStore.createScope(windowId: winId, ownerPid: resolvedPid, axWindow: resolvedBox, access: accessMode)
             return makeMCPToolJSON(isError: false, value: .object([
-                "scope": .string(scopeId),
-                "rev": .int(1)
+                "scope": .string(rec.scopeId),
+                "rev": .int(rec.rev),
+                "access": .string(rec.access.rawValue)
             ]))
 
         default:
@@ -333,15 +445,10 @@ public final class MCPStdioServer: Sendable {
             ]))
         }
 
-        guard let bound = selectedScopes.withLock({ $0[scope] }) else {
-            return makeMCPToolJSON(isError: true, value: .object([
-                "code": .string(ExecutionErrorCode.staleScope.rawValue),
-                "message": .string("Unknown or expired scope handle")
-            ]))
-        }
-        if bound.windowId == -999 && options.enableSimulationScope {
+        if let simBound = selectedScopes.withLock({ $0[scope] }),
+           simBound.windowId == -999 && options.enableSimulationScope {
             return makeMCPToolJSON(isError: false, value: .object([
-                "rev": .int(bound.rev),
+                "rev": .int(simBound.rev),
                 "items": .array([
                     .object([
                         "role": .string("AXTextArea"),
@@ -352,24 +459,291 @@ public final class MCPStdioServer: Sendable {
                 ])
             ]))
         }
-        guard AXProbe.isAccessibilityTrusted() else {
+
+        if let rec = scopeStore.record(scopeId: scope) {
+            guard case .success = gate.authorizeRead(windowId: rec.windowId) else {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.denied.rawValue),
+                    "message": .string("Window for scope is not authorized by the active lease")
+                ]))
+            }
+            let backendToUse: ExecutionBackend = customBackend ?? liveBackend
+            do {
+                let scan = try backendToUse.scanScope(scope: scope, withinHandle: nil)
+                let matched = scan.root.flatten().filter {
+                    SelectorMatcher.matchesObserveQuery(snapshot: $0.snapshot, ref: $0.handle, query: query)
+                }
+                let allDicts = matched.map { $0.snapshot.summaryDictionary(ref: $0.handle) }
+                let limitedDicts = Array(allDicts.prefix(50))
+                let currentRev = scopeStore.record(scopeId: scope)?.rev ?? rec.rev
+
+                var baseResult: [String: JSONValue] = [
+                    "rev": .int(currentRev),
+                    "items": .array(limitedDicts.map { .object($0) }),
+                    "scan_complete": .bool(scan.isComplete)
+                ]
+                if matched.count > limitedDicts.count {
+                    baseResult["truncated"] = .bool(true)
+                    baseResult["total_matches"] = .int(matched.count)
+                }
+                if matched.isEmpty && VisionInspector.isVisualRequired(scan: scan) {
+                    baseResult["code"] = .string(ExecutionErrorCode.visualRequired.rawValue)
+                    baseResult["visual_required"] = .bool(true)
+                }
+
+                if let since = obj["since"]?.intValue, let prev = scopeStore.observedSnapshot(scopeId: scope, rev: since), prev.query == query {
+                    // Diff by stable semantic fingerprints (role|subrole|text|title|placeholder|value + occurrence)
+                    // because per-scan AX handles (`e_N`) are intentionally monotonic and ephemeral.
+                    let prevTagged = Self.fingerprintObservedItems(prev.items)
+                    let curTagged = Self.fingerprintObservedItems(allDicts)
+                    let prevKeys = Set(prevTagged.map(\.key))
+                    let curKeys = Set(curTagged.map(\.key))
+                    let added = curTagged.filter { !prevKeys.contains($0.key) }.map(\.item)
+                    let removedRefs: [JSONValue] = prevTagged
+                        .filter { !curKeys.contains($0.key) }
+                        .compactMap { $0.item["ref"]?.stringValue }
+                        .sorted()
+                        .map { .string($0) }
+                    baseResult["base"] = .int(since)
+                    baseResult["diff"] = .object([
+                        "added": .array(added.map { .object($0) }),
+                        "removed_refs": .array(removedRefs)
+                    ])
+                }
+                scopeStore.storeObserved(scopeId: scope, rev: currentRev, query: query, items: allDicts)
+                return makeMCPToolJSON(isError: false, value: .object(baseResult))
+            } catch {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.staleScope.rawValue),
+                    "message": .string("Scope window became stale or unreadable")
+                ]))
+            }
+        }
+
+        return makeMCPToolJSON(isError: true, value: .object([
+            "code": .string(ExecutionErrorCode.staleScope.rawValue),
+            "message": .string("Unknown or expired scope handle")
+        ]))
+    }
+
+    private func handleInspectRegion(args: JSONValue) -> JSONValue {
+        guard options.stage >= .p3 || options.includeVisualInspect else {
             return makeMCPToolJSON(isError: true, value: .object([
                 "code": .string(ExecutionErrorCode.denied.rawValue),
-                "message": .string("Accessibility permission is not granted")
+                "message": .string("inspect_region requires Phase 3 (p3_vision); current stage is \(options.stage.capabilityName)")
             ]))
         }
-        return makeMCPToolJSON(isError: false, value: .object([
-            "rev": .int(bound.rev),
-            "items": .array([])
-        ]))
+        guard let obj = args.objectValue,
+              let scope = obj["scope"]?.stringValue, !scope.isEmpty, scope.count <= 64,
+              let rev = obj["rev"]?.intValue, rev >= 1,
+              let ref = obj["ref"]?.stringValue, !ref.isEmpty, ref.count <= 64 else {
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                "message": .string("inspect_region requires scope, rev>=1, and ref")
+            ]))
+        }
+        let allowedKeys: Set<String> = ["scope", "rev", "ref", "mode", "grid_overlay", "max_edge"]
+        for k in obj.keys where !allowedKeys.contains(k) {
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                "message": .string("unexpected property '\(k)' in inspect_region")
+            ]))
+        }
+        let mode = obj["mode"]?.stringValue ?? "ocr"
+        guard mode == "ocr" || mode == "crop" else {
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                "message": .string("inspect_region mode must be 'ocr' or 'crop'")
+            ]))
+        }
+        let gridOverlay = obj["grid_overlay"]?.boolValue ?? true
+        let maxEdge: Int
+        if let rawEdge = obj["max_edge"] {
+            guard let e = rawEdge.intValue, e >= 256, e <= 1024 else {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                    "message": .string("inspect_region max_edge must be an integer in 256..1024")
+                ]))
+            }
+            maxEdge = e
+        } else {
+            maxEdge = 1024
+        }
+
+        guard let rec = scopeStore.record(scopeId: scope) else {
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.staleScope.rawValue),
+                "message": .string("Unknown or expired scope handle")
+            ]))
+        }
+        guard rec.rev == rev else {
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.staleScope.rawValue),
+                "message": .string("Snapshot rev mismatch: expected \(rec.rev), got \(rev)")
+            ]))
+        }
+        let lease: TaskLease
+        switch gate.authorizeRead(windowId: rec.windowId) {
+        case .failure(let code):
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(code.rawValue),
+                "message": .string("Window for scope is not authorized by active lease")
+            ]))
+        case .success(let l):
+            lease = l
+        }
+
+        let backendToUse: ExecutionBackend = customBackend ?? liveBackend
+
+        // Phase 3 100% Privacy & Sensitive Region Guard (BEFORE capturing any pixels!).
+        if PrivacyGuard.isPrivacyBlockedApp(
+            ownerName: backendToUse.windowOwnerName(scope: scope),
+            windowTitle: backendToUse.windowTitle(scope: scope)
+        ) {
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.denied.rawValue),
+                "message": .string("Refusing visual capture on privacy-protected app/window (password/auth manager)")
+            ]))
+        }
+        if ref != "window", let snap = backendToUse.readSnapshot(forHandle: ref, scope: scope) {
+            if snap.isSensitive || snap.role == "AXSecureTextField" {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.denied.rawValue),
+                    "message": .string("Refusing visual inspection on sensitive secure text field")
+                ]))
+            }
+        }
+        // Fail-closed privacy scan: if AX cannot complete scanning the target region, refuse pixel capture.
+        let privacyScan: AXScanTree
+        do {
+            privacyScan = try backendToUse.scanScope(scope: scope, withinHandle: ref == "window" ? nil : ref)
+        } catch {
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.staleScope.rawValue),
+                "message": .string("Unable to verify region privacy via AX before capture; refusing fail-open screenshot")
+            ]))
+        }
+        if PrivacyGuard.containsSensitiveField(in: privacyScan) {
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.denied.rawValue),
+                "message": .string("Refusing visual capture because target region contains an AXSecureTextField")
+            ]))
+        }
+        if !privacyScan.isComplete {
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.denied.rawValue),
+                "message": .string("AX privacy scan was truncated; refusing visual capture without complete sensitive-field verification")
+            ]))
+        }
+
+        if mode == "crop" && !lease.allowVisualCrop {
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.denied.rawValue),
+                "message": .string("mode='crop' requires explicit visual crop lease authorization; use mode='ocr' instead")
+            ]))
+        }
+
+        guard let winFrame = backendToUse.windowFrame(scope: scope), winFrame.width > 0, winFrame.height > 0 else {
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.staleScope.rawValue),
+                "message": .string("Unable to resolve logical window frame for visual coordinate mapping")
+            ]))
+        }
+
+        guard let cgImage = backendToUse.captureRegionImage(scope: scope, ref: ref == "window" ? nil : ref) else {
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.visualRequired.rawValue),
+                "message": .string("Unable to capture authorized region image (check Screen Recording permission or window visibility)")
+            ]))
+        }
+        let regFrame = (ref == "window" ? nil : backendToUse.elementFrame(handle: ref, scope: scope)) ?? winFrame
+
+        if mode == "ocr" {
+            do {
+                let lines = try (ocrProvider ?? VisionInspector.recognizeText)(cgImage)
+                let handles = visualHandleStore.registerOCRHandles(
+                    scope: scope,
+                    rev: rec.rev,
+                    lines: lines,
+                    windowFrame: winFrame,
+                    regionFrame: regFrame
+                )
+                let lineValues: [JSONValue] = zip(lines, handles).map { line, handle in
+                    .object([
+                        "vref": .string(handle.vref),
+                        "text": .string(line.text),
+                        "confidence": .double(line.confidence),
+                        "box": .array(line.box.map { .double($0) })
+                    ])
+                }
+                let fullText = lines.map(\.text).joined(separator: "\n")
+                return makeMCPToolJSON(isError: false, value: .object([
+                    "rev": .int(rec.rev),
+                    "mode": .string("ocr"),
+                    "ref": .string(ref),
+                    "local_only": .bool(true),
+                    "lines": .array(lineValues),
+                    "text": .string(fullText)
+                ]))
+            } catch {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.insufficientEvidence.rawValue),
+                    "message": .string("Local Vision OCR failed: \(error)")
+                ]))
+            }
+        } else {
+            let imageToEncode: CGImage
+            var somRefs: [JSONValue] = []
+            if gridOverlay {
+                let som = VisionInspector.drawSoMGrid(cgImage, cols: 4, rows: 4, maxEdge: maxEdge)
+                imageToEncode = som.annotated
+                let registered = visualHandleStore.registerSoMGridHandles(
+                    scope: scope,
+                    rev: rec.rev,
+                    cells: som.cells,
+                    windowFrame: winFrame,
+                    regionFrame: regFrame
+                )
+                somRefs = registered.map { rec in
+                    .object([
+                        "vref": .string(rec.vref),
+                        "box": .array(rec.normalizedBox.map { .double($0) })
+                    ])
+                }
+            } else {
+                imageToEncode = cgImage
+            }
+
+            guard let encoded = VisionInspector.encodeCroppedPNG(imageToEncode, maxDimension: maxEdge) else {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.insufficientEvidence.rawValue),
+                    "message": .string("Failed to encode cropped region PNG")
+                ]))
+            }
+            var payload: [String: JSONValue] = [
+                "rev": .int(rec.rev),
+                "mode": .string("crop"),
+                "ref": .string(ref),
+                "grid_overlay": .bool(gridOverlay),
+                "mime_type": .string(encoded.mimeType),
+                "width": .int(encoded.width),
+                "height": .int(encoded.height),
+                "byte_count": .int(encoded.byteCount),
+                "data_base64": .string(encoded.dataBase64)
+            ]
+            if !somRefs.isEmpty {
+                payload["som_refs"] = .array(somRefs)
+            }
+            return makeMCPToolJSON(isError: false, value: .object(payload))
+        }
     }
 
     private func handleAct(
         args: JSONValue,
+        planId: String,
         isRequestCancelled: @escaping @Sendable () -> Bool,
         onRegisterRequestCancel: @escaping @Sendable (@escaping @Sendable () -> Void) -> Void
     ) -> JSONValue {
-        // 1. Validate complete plan BEFORE touching any state or dispatching any step (Appendix A3/A4).
         let plan: ValidatedActPlan
         switch PlanValidator.validateActArguments(args) {
         case .success(let validated):
@@ -390,7 +764,6 @@ public final class MCPStdioServer: Sendable {
         let entryGen = gate.currentGeneration()
         let snap = gate.snapshot()
 
-        // 2. Simulation scope (`w_sim_1`) for 0B deterministic handshake, cancellation, and lease tests:
         if options.enableSimulationScope && plan.scope == "w_sim_1" {
             return executeSimulatedPlan(
                 plan: plan,
@@ -400,7 +773,6 @@ public final class MCPStdioServer: Sendable {
             )
         }
 
-        // 3. Real window execution: strictly forbid write unless trusted Host Bridge lease is active & bound (A1.2 & C1).
         guard snap.isDispatchOpen, snap.activeLeaseSessionId != nil else {
             let report = PlanExecutionReport(
                 status: .blocked,
@@ -409,12 +781,12 @@ public final class MCPStdioServer: Sendable {
                 failedStep: 1,
                 code: snap.lastStopReason != nil ? .cancelled : .denied,
                 effect: .none,
-                detail: "No active session-bound task lease; refusing unverified MCP execution"
+                detail: "No active task lease; refusing unverified MCP execution"
             )
             return encodeReportToolJSON(report, isError: true)
         }
 
-        guard let bound = selectedScopes.withLock({ $0[plan.scope] }) else {
+        guard let boundRec = scopeStore.record(scopeId: plan.scope) else {
             let report = PlanExecutionReport(
                 status: .blocked,
                 rev: plan.rev,
@@ -426,31 +798,31 @@ public final class MCPStdioServer: Sendable {
             )
             return encodeReportToolJSON(report, isError: true)
         }
-        guard bound.rev == plan.rev else {
+        guard case .success = gate.authorizeRead(windowId: boundRec.windowId) else {
             let report = PlanExecutionReport(
                 status: .blocked,
-                rev: bound.rev,
+                rev: boundRec.rev,
                 completed: 0,
                 failedStep: 1,
-                code: .staleScope,
+                code: .denied,
                 effect: .none,
-                detail: "Snapshot rev mismatch"
+                detail: "Scope window not in active lease whitelist"
             )
             return encodeReportToolJSON(report, isError: true)
         }
 
-        // Phase 0B safety gate: before Phase 0C/0D isolated window adapter is explicitly leased, refuse writes cleanly.
-        let report = PlanExecutionReport(
-            status: .blocked,
-            rev: bound.rev,
-            completed: 0,
-            failedStep: 1,
-            code: .insufficientEvidence,
-            effect: .none,
-            detail: "Phase 0B safety fence: real-window write disabled until session binding and isolated target window are verified"
+        let report = planExecutor.execute(
+            plan: plan,
+            planId: planId,
+            entryGen: entryGen,
+            isRequestCancelled: isRequestCancelled,
+            onRegisterRequestCancel: onRegisterRequestCancel
         )
-        return encodeReportToolJSON(report, isError: true)
+        return encodeReportToolJSON(report, isError: report.status != .completed)
     }
+
+    public var scopeStoreForTesting: ScopeStore { scopeStore }
+    public var visualHandleStoreForTesting: VisualHandleStore { visualHandleStore }
 
     private func executeSimulatedPlan(
         plan: ValidatedActPlan,
@@ -482,12 +854,12 @@ public final class MCPStdioServer: Sendable {
             }
 
             switch step {
-            case .find, .assertUnique:
+            case .find, .findVisual, .assertUnique:
                 completed = stepNo
 
-            case .doOpen, .doFill, .doSubmitSearch:
+            case .doOpen, .doClick, .doFill, .doScroll, .doSubmit:
                 let isSearch: Bool
-                if case .doSubmitSearch = step { isSearch = true } else { isSearch = false }
+                if case .doSubmit(let intent) = step, intent == .search { isSearch = true } else { isSearch = false }
                 let acquire = gate.acquireDispatchSlot(
                     expectedGeneration: entryGen,
                     windowId: -999,
@@ -521,7 +893,6 @@ public final class MCPStdioServer: Sendable {
                 completed = stepNo
 
             case .awaitCondition(_, _, let timeoutMs):
-                // Wait up to min(timeoutMs, 1500) in simulation so 0B can test mid-await cancellation latency!
                 let sem = DispatchSemaphore(value: 0)
                 let wokeOnce = OSAllocatedUnfairLock(initialState: false)
                 let wake: @Sendable () -> Void = {
@@ -568,22 +939,6 @@ public final class MCPStdioServer: Sendable {
             lastDispatchedStep: lastDispatched
         )
         return encodeReportToolJSON(report, isError: false)
-    }
-
-    private func checkReadWindowAuthorized(windowId: Int) -> Result<TaskLease, ExecutionErrorCode> {
-        let snap = gate.snapshot()
-        guard snap.isDispatchOpen, let sessionId = snap.activeLeaseSessionId, let taskId = snap.activeLeaseTaskId else {
-            return .failure(.denied)
-        }
-        return .success(TaskLease(
-            taskId: taskId,
-            sessionId: sessionId,
-            taskGeneration: snap.generation,
-            allowedWindowIds: [windowId],
-            allowIsolatedWrite: false,
-            allowIsolatedSearchSubmit: false,
-            ttlMs: 1000
-        ))
     }
 
     private func encodeReportToolJSON(_ report: PlanExecutionReport, isError: Bool) -> JSONValue {
@@ -656,6 +1011,26 @@ public final class MCPStdioServer: Sendable {
         if let data = ("[skydive-mcp] " + msg + "\n").data(using: .utf8) {
             FileHandle.standardError.write(data)
         }
+    }
+
+    private static func fingerprintObservedItems(_ items: [[String: JSONValue]]) -> [(key: String, item: [String: JSONValue])] {
+        var counts: [String: Int] = [:]
+        var tagged: [(key: String, item: [String: JSONValue])] = []
+        tagged.reserveCapacity(items.count)
+        for item in items {
+            let base = [
+                item["role"]?.stringValue ?? "",
+                item["subrole"]?.stringValue ?? "",
+                item["text"]?.stringValue ?? "",
+                item["title"]?.stringValue ?? "",
+                item["placeholder"]?.stringValue ?? "",
+                item["value"]?.stringValue ?? ""
+            ].joined(separator: "|")
+            let occ = (counts[base] ?? 0) + 1
+            counts[base] = occ
+            tagged.append((key: "\(base)#\(occ)", item: item))
+        }
+        return tagged
     }
 
     private func requestIdKey(_ id: JSONValue) -> String {

@@ -7,17 +7,42 @@ import VoiceDeskCore
 @main
 enum VoiceDeskMain {
     static func main() async {
-        let args = Array(CommandLine.arguments.dropFirst())
+        var args = Array(CommandLine.arguments.dropFirst())
+        // Workaround for LaunchServices `open --args` dropping argv on some macOS versions: optional env JSON array.
+        if let raw = ProcessInfo.processInfo.environment["VOICEDESK_EXTRA_ARGS"],
+           let data = raw.data(using: .utf8),
+           let extra = try? JSONDecoder().decode([String].self, from: data) {
+            args.append(contentsOf: extra)
+        }
 
         if args.contains("--mcp-stdio") {
             let ptcMode = args.contains("--ptc-schema")
             let simMode = args.contains("--enable-sim-scope")
+            let visualMode = args.contains("--enable-visual-inspect")
+            let parsedStage: ExecutionStage = {
+                for (idx, arg) in args.enumerated() {
+                    if arg.hasPrefix("--stage="), let s = ExecutionStage.parse(String(arg.dropFirst("--stage=".count))) {
+                        return s
+                    }
+                    if arg == "--stage", idx + 1 < args.count, let s = ExecutionStage.parse(args[idx + 1]) {
+                        return s
+                    }
+                }
+                return visualMode ? .p3 : .p1
+            }()
             let gate = CancellationGate()
+            let confirmationLedger = SideEffectConfirmationLedger()
+            let overlayTracker = ExecutionOverlayTracker()
             var controlServer: LocalControlServer?
 
             if let sockIdx = args.firstIndex(of: "--control-socket"), sockIdx + 1 < args.count {
                 let sockPath = args[sockIdx + 1]
-                let server = LocalControlServer(socketPath: sockPath, gate: gate)
+                let server = LocalControlServer(
+                    socketPath: sockPath,
+                    gate: gate,
+                    confirmationLedger: confirmationLedger,
+                    overlayTracker: overlayTracker
+                )
                 do {
                     try server.start()
                     controlServer = server
@@ -28,15 +53,39 @@ enum VoiceDeskMain {
                     exit(2)
                 }
             }
-            defer { controlServer?.stop() }
+            // Install SIGTERM/SIGINT graceful shutdown so DSH termination trips the gate and cleans control.sock.
+            signal(SIGTERM, SIG_IGN)
+            signal(SIGINT, SIG_IGN)
+            let sigQueue = DispatchQueue(label: "voicedesk.mcp.signals")
+            let serverForSignal = controlServer
+            let installSignal: (Int32) -> DispatchSourceSignal = { sig in
+                let src = DispatchSource.makeSignalSource(signal: sig, queue: sigQueue)
+                src.setEventHandler {
+                    _ = gate.trip(reason: .controlChannelDisconnected)
+                    serverForSignal?.stop()
+                    exit(0)
+                }
+                src.resume()
+                return src
+            }
+            let termSource = installSignal(SIGTERM)
+            let intSource = installSignal(SIGINT)
+            defer {
+                termSource.cancel()
+                intSource.cancel()
+                controlServer?.stop()
+            }
 
             let mcp = MCPStdioServer(
                 gate: gate,
                 options: MCPServerOptions(
+                    stage: parsedStage,
                     ptcCompatibleSchema: ptcMode,
-                    includeVisualInspect: false,
+                    includeVisualInspect: visualMode,
                     enableSimulationScope: simMode
-                )
+                ),
+                overlayTracker: overlayTracker,
+                confirmationLedger: confirmationLedger
             )
             mcp.runStdioLoop()
             return
@@ -55,6 +104,97 @@ enum VoiceDeskMain {
             ]
             if let str = try? JSONValue.object(report).encodeString() {
                 print(str)
+            }
+            return
+        }
+
+        if args.contains("--list-windows") {
+            setvbuf(stdout, nil, _IOLBF, 0)
+            let list = AXProbe.listStandardWindows(limit: 200)
+            let items: [JSONValue] = list.map { w in
+                .object([
+                    "windowId": .int(w.windowId),
+                    "ownerPid": .int(Int(w.ownerPid)),
+                    "ownerName": .string(w.ownerName),
+                    "alias": .string(w.alias)
+                ])
+            }
+            let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            print((try? JSONValue.object([
+                "windows": .array(items),
+                "frontmost_pid": .int(Int(frontPid))
+            ]).encodeString()) ?? "{}")
+            return
+        }
+
+        if let idx = args.firstIndex(of: "--activate-window"), idx + 2 < args.count,
+           let pid = pid_t(args[idx + 1]), let windowId = Int(args[idx + 2]) {
+            setvbuf(stdout, nil, _IOLBF, 0)
+            // Pure AppKit + AX activation: never uses Apple Events / AppleScript.
+            if #available(macOS 14.0, *) {
+                NSRunningApplication(processIdentifier: pid)?.activate()
+            }
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.5)
+            AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            // Enable Chromium/Electron web content accessibility when supported (ignored on native AppKit apps).
+            AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            if let win = findAXWindowElement(windowId: windowId) {
+                _ = AXUIElementPerformAction(win.element, "AXRaise" as CFString)
+                AXUIElementSetAttributeValue(win.element, kAXMainAttribute as CFString, kCFBooleanTrue)
+                AXUIElementSetAttributeValue(win.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+            return
+        }
+
+        if let idx = args.firstIndex(of: "--press-sheet-button"), idx + 2 < args.count,
+           let windowId = Int(args[idx + 1]) {
+            setvbuf(stdout, nil, _IOLBF, 0)
+            // Test-setup helper: presses a button inside a window sheet via AXPress (used to dismiss first-run prompts).
+            let title = args[idx + 2]
+            guard let win = findAXWindowElement(windowId: windowId) else {
+                print(#"{"ok":false,"error":"window_not_found"}"#)
+                exit(2)
+            }
+            // Find sheet root from window directly via AX children (we walk AX children for AXSheet).
+            let sheetBox = findSheetInWindow(win.element)
+            guard let sheet = sheetBox else {
+                print(#"{"ok":true,"pressed":false,"reason":"no_sheet"}"#)
+                return
+            }
+            let pressed = pressButtonTitled(in: sheet, title: title)
+            print((try? JSONValue.object(["ok": .bool(true), "pressed": .bool(pressed)]).encodeString()) ?? "{}")
+            return
+        }
+
+        if let idx = args.firstIndex(of: "--dump-ax-window"), idx + 1 < args.count,
+           let windowId = Int(args[idx + 1]) {
+            setvbuf(stdout, nil, _IOLBF, 0)
+            // Independent read-only verifier dump (does not use PlanExecutor or act path).
+            guard let win = findAXWindowElement(windowId: windowId) else {
+                print(#"{"ok":false,"error":"window_not_found"}"#)
+                exit(2)
+            }
+            var pidVal: pid_t = 0
+            AXUIElementGetPid(win.element, &pidVal)
+            let store = ScopeStore()
+            let backend = LiveAXBackend(scopeStore: store)
+            let rec = store.createScope(windowId: windowId, ownerPid: pidVal, axWindow: win)
+            do {
+                let scan = try backend.scanScope(scope: rec.scopeId, withinHandle: nil)
+                let items = scan.root.flatten().map { node in
+                    JSONValue.object(node.snapshot.summaryDictionary(ref: node.handle, maxTextLength: 500))
+                }
+                let payload: JSONValue = .object([
+                    "ok": .bool(true),
+                    "scan_complete": .bool(scan.isComplete),
+                    "items": .array(items)
+                ])
+                print((try? payload.encodeString()) ?? "{}")
+            } catch {
+                print(#"{"ok":false,"error":"scan_failed"}"#)
+                exit(3)
             }
             return
         }
@@ -83,10 +223,86 @@ enum VoiceDeskMain {
             exit(exitCode)
         }
 
+        // One-shot request-file bridge for `open` LaunchServices launches where sandbox strips argv/env.
+        // The file is deleted atomically upon consumption so subsequent normal GUI launches never re-trigger it.
+        let reqFile = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("bench0a_request.json")
+        if FileManager.default.fileExists(atPath: reqFile.path) {
+            do {
+                let data = try Data(contentsOf: reqFile)
+                try FileManager.default.removeItem(at: reqFile)
+                struct BenchRequest: Decodable {
+                    let manifestPath: String
+                    let concurrentAX: Bool?
+                    let requestAuth: Bool?
+                    let outputPath: String?
+                }
+                let req = try JSONDecoder().decode(BenchRequest.self, from: data)
+                let exitCode = await runBenchmark0A(
+                    manifestPath: req.manifestPath,
+                    concurrentAX: req.concurrentAX ?? false,
+                    requestAuth: req.requestAuth ?? false,
+                    outputPath: req.outputPath
+                )
+                exit(exitCode)
+            } catch {
+                FileHandle.standardError.write("Failed to read bench0a_request.json: \(error)\n".data(using: .utf8)!)
+                exit(2)
+            }
+        }
+
         // Default GUI app launch
         await MainActor.run {
             VoiceDeskGUIApp.main()
         }
+    }
+
+    /// Finds an AX window element matching a CoreGraphics window number via frame/PID matching (pure AX + CGWindowInfo).
+    private static func findAXWindowElement(windowId: Int) -> AXElementBox? {
+        guard AXIsProcessTrusted() else { return nil }
+        let windows = AXProbe.listStandardWindows(limit: 200)
+        guard let target = windows.first(where: { $0.windowId == windowId }) else { return nil }
+        let backend = LiveAXBackend(scopeStore: ScopeStore())
+        if let box = backend.resolveWindowElement(windowId: windowId, pid: target.ownerPid) {
+            return box
+        }
+        // Fallback only when unambiguous: single AX window for this owner PID.
+        let appEl = AXUIElementCreateApplication(target.ownerPid)
+        var winsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
+              let wins = winsRef as? [AXUIElement], wins.count == 1 else { return nil }
+        return AXElementBox(wins[0])
+    }
+
+    private static func findSheetInWindow(_ root: AXUIElement) -> AXUIElement? {
+        var roleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(root, kAXRoleAttribute as CFString, &roleRef) == .success,
+           (roleRef as? String) == "AXSheet" {
+            return root
+        }
+        var kidsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(root, kAXChildrenAttribute as CFString, &kidsRef) == .success,
+              let kids = kidsRef as? [AXUIElement] else { return nil }
+        for k in kids {
+            if let found = findSheetInWindow(k) { return found }
+        }
+        return nil
+    }
+
+    private static func pressButtonTitled(in root: AXUIElement, title: String) -> Bool {
+        var roleRef: CFTypeRef?
+        var titleRef: CFTypeRef?
+        AXUIElementCopyAttributeValue(root, kAXRoleAttribute as CFString, &roleRef)
+        AXUIElementCopyAttributeValue(root, kAXTitleAttribute as CFString, &titleRef)
+        if (roleRef as? String) == "AXButton", (titleRef as? String) == title {
+            return AXUIElementPerformAction(root, kAXPressAction as CFString) == .success
+        }
+        var kidsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(root, kAXChildrenAttribute as CFString, &kidsRef) == .success,
+              let kids = kidsRef as? [AXUIElement] else { return false }
+        for k in kids {
+            if pressButtonTitled(in: k, title: title) { return true }
+        }
+        return false
     }
 
     private static func runSelfTest() async -> Int32 {

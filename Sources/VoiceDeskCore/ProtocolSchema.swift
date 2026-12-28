@@ -1,6 +1,95 @@
 import Foundation
 
-/// Appendix A3 standard error codes.
+/// Execution capability stage (Skydive Lite V2.2 · Appendix A1.3).
+/// Strict stage gating: unenabled stage features return `DENIED`, never silently degrade.
+public enum ExecutionStage: String, Sendable, Codable, CaseIterable, Comparable {
+    case p1
+    case p2
+    case p3
+
+    public var capabilityName: String {
+        switch self {
+        case .p1: return "p1_safe"
+        case .p2: return "p2_side_effect"
+        case .p3: return "p3_vision"
+        }
+    }
+
+    private var rank: Int {
+        switch self {
+        case .p1: return 1
+        case .p2: return 2
+        case .p3: return 3
+        }
+    }
+
+    public static func < (lhs: ExecutionStage, rhs: ExecutionStage) -> Bool {
+        lhs.rank < rhs.rank
+    }
+
+    public static func parse(_ raw: String) -> ExecutionStage? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "p1", "phase1", "p1_safe", "1": return .p1
+        case "p2", "phase2", "p2_side_effect", "2": return .p2
+        case "p3", "phase3", "p3_vision", "3": return .p3
+        default: return nil
+        }
+    }
+}
+
+/// Scope access isolation mode for cross-app dual-window flows (Phase 2).
+public enum ScopeAccessMode: String, Sendable, Codable, Equatable {
+    case read
+    case write
+}
+
+/// Supported `do(submit)` intents across Phase 1 (`search`) and Phase 2 (`send`, `form_submit`, `delete`, `confirm`).
+public enum SubmitIntent: String, Sendable, Codable, CaseIterable, Equatable {
+    case search
+    case send
+    case formSubmit = "form_submit"
+    case delete
+    case confirm
+
+    public var isHighRiskSideEffect: Bool {
+        self != .search
+    }
+
+    public var displayLabel: String {
+        switch self {
+        case .search: return "搜索提交"
+        case .send: return "发送"
+        case .formSubmit: return "提交表单"
+        case .delete: return "删除"
+        case .confirm: return "高危确认"
+        }
+    }
+}
+
+/// Supported `do(scroll)` directions (Phase 2).
+public enum ScrollDirection: String, Sendable, Codable, CaseIterable, Equatable {
+    case up
+    case down
+    case left
+    case right
+}
+
+/// Supported `do(scroll)` amounts (Phase 2).
+public enum ScrollAmount: String, Sendable, Codable, CaseIterable, Equatable {
+    case small
+    case half
+    case page
+
+    public var lineDelta: Int32 {
+        switch self {
+        case .small: return 3
+        case .half: return 10
+        case .page: return 22
+        }
+    }
+}
+
+/// Appendix A3 standard error codes (v0.5).
 public enum ExecutionErrorCode: String, Error, Sendable, Codable, CaseIterable {
     case invalidPlan = "INVALID_PLAN"
     case staleScope = "STALE_SCOPE"
@@ -10,6 +99,7 @@ public enum ExecutionErrorCode: String, Error, Sendable, Codable, CaseIterable {
     case insufficientEvidence = "INSUFFICIENT_EVIDENCE"
     case unverifiedEffect = "UNVERIFIED_EFFECT"
     case denied = "DENIED"
+    case confirmationRejected = "CONFIRMATION_REJECTED"
     case cancelled = "CANCELLED"
     case busy = "BUSY"
     case visualRequired = "VISUAL_REQUIRED"
@@ -37,6 +127,22 @@ public enum PlanExecutionStatus: String, Sendable, Codable {
     case unknown
 }
 
+public struct CandidateSummary: Sendable, Codable, Equatable {
+    public let ref: String?
+    public let role: String
+    public let subrole: String?
+    public let text: String?
+    public let placeholder: String?
+
+    public init(ref: String?, role: String, subrole: String?, text: String?, placeholder: String?) {
+        self.ref = ref
+        self.role = role
+        self.subrole = subrole
+        self.text = text.map { String($0.prefix(80)) }
+        self.placeholder = placeholder.map { String($0.prefix(80)) }
+    }
+}
+
 /// Appendix A3 & A5 canonical execution report. Steps are 1-indexed.
 public struct PlanExecutionReport: Sendable, Codable, Equatable {
     public let status: PlanExecutionStatus
@@ -48,6 +154,8 @@ public struct PlanExecutionReport: Sendable, Codable, Equatable {
     public let lastDispatchedStep: Int?
     public let inFlightStep: Int?
     public let detail: String?
+    public let candidates: [CandidateSummary]?
+    public let totalMatches: Int?
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -59,6 +167,8 @@ public struct PlanExecutionReport: Sendable, Codable, Equatable {
         case lastDispatchedStep = "last_dispatched_step"
         case inFlightStep = "in_flight_step"
         case detail
+        case candidates
+        case totalMatches = "total_matches"
     }
 
     public init(
@@ -70,7 +180,9 @@ public struct PlanExecutionReport: Sendable, Codable, Equatable {
         effect: EffectState,
         lastDispatchedStep: Int? = nil,
         inFlightStep: Int? = nil,
-        detail: String? = nil
+        detail: String? = nil,
+        candidates: [CandidateSummary]? = nil,
+        totalMatches: Int? = nil
     ) {
         self.status = status
         self.rev = rev
@@ -81,20 +193,22 @@ public struct PlanExecutionReport: Sendable, Codable, Equatable {
         self.lastDispatchedStep = lastDispatchedStep
         self.inFlightStep = inFlightStep
         self.detail = detail
+        self.candidates = candidates
+        self.totalMatches = totalMatches
     }
 }
 
-/// Appendix A2 v0.4 tool schemas for MCP `tools/list`.
+/// Appendix A2 v0.5 tool schemas for MCP `tools/list`.
 public enum ProtocolSchema {
-    /// Verbatim Appendix A2 v0.4 JSON array (all 4 tools; `inspect_region` filtered out unless `includeVisualInspect` is true).
-    public static let verbatimV04AllToolsJSON = #"""
+    /// Complete v0.5 JSON schema (all 4 tools; `inspect_region` registered only in Phase 3 or when `includeVisualInspect` is true).
+    public static let verbatimV05AllToolsJSON = #"""
 [
-  {"name":"app_control","description":"列出已授权窗口，或选择一个任务窗口。","inputSchema":{"type":"object","oneOf":[
+  {"name":"app_control","description":"列出已授权窗口，或选择一个任务窗口（Phase 2 支持区分只读来源窗口与写入目标窗口）。","inputSchema":{"type":"object","oneOf":[
     {"type":"object","properties":{"op":{"const":"list"}},"required":["op"],"additionalProperties":false},
-    {"type":"object","properties":{"op":{"const":"select"},"window":{"type":"string","minLength":1,"maxLength":64}},"required":["op","window"],"additionalProperties":false}
+    {"type":"object","properties":{"op":{"const":"select"},"window":{"type":"string","minLength":1,"maxLength":64},"access":{"enum":["read","write"],"default":"write"}},"required":["op","window"],"additionalProperties":false}
   ]}},
   {"name":"observe","description":"查询任务相关控件；提供基线版本时优先返回变化。","inputSchema":{"type":"object","properties":{"scope":{"type":"string","minLength":1,"maxLength":64},"query":{"type":"string","minLength":1,"maxLength":100},"since":{"type":"integer","minimum":1}},"required":["scope","query"],"additionalProperties":false}},
-  {"name":"act","description":"按 AX 属性定位并验证。submit 仅限已授权搜索，不接受按键，异常即停。","inputSchema":{"type":"object",
+  {"name":"act","description":"按可观测属性定位并执行验证。高危动作由本地独立弹窗确认，不接受裸按键或盲坐标，异常即停。","inputSchema":{"type":"object",
     "$defs":{"selector":{"type":"object","properties":{
       "role":{"type":"string","pattern":"^AX[A-Za-z][A-Za-z0-9_]{0,63}$"},
       "subrole":{"type":"string","pattern":"^AX[A-Za-z][A-Za-z0-9_]{0,63}$"},
@@ -105,10 +219,13 @@ public enum ProtocolSchema {
     },"required":["role"],"additionalProperties":false}},"properties":{
     "scope":{"type":"string","minLength":1,"maxLength":64},"rev":{"type":"integer","minimum":1},"steps":{"type":"array","minItems":1,"maxItems":24,"items":{"oneOf":[
       {"type":"object","properties":{"op":{"const":"find"},"where":{"$ref":"#/$defs/selector"}},"required":["op","where"],"additionalProperties":false},
+      {"type":"object","properties":{"op":{"const":"find_visual"},"vref":{"type":"string","minLength":1,"maxLength":64}},"required":["op","vref"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"const":"assert_unique"}},"required":["op"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"open"}},"required":["op","action"],"additionalProperties":false},
+      {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"click"}},"required":["op","action"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"fill"},"text":{"type":"string","minLength":1,"maxLength":2000}},"required":["op","action","text"],"additionalProperties":false},
-      {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"submit"},"intent":{"const":"search"}},"required":["op","action","intent"],"additionalProperties":false},
+      {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"scroll"},"direction":{"enum":["up","down","left","right"]},"amount":{"enum":["small","half","page"],"default":"half"}},"required":["op","action","direction"],"additionalProperties":false},
+      {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"submit"},"intent":{"enum":["search","send","form_submit","delete","confirm"]}},"required":["op","action","intent"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"enum":["await","verify"]},
         "target":{"oneOf":[{"const":"last_action"},{"$ref":"#/$defs/selector"}]},
         "check":{"oneOf":[
@@ -117,21 +234,25 @@ public enum ProtocolSchema {
           {"type":"object","properties":{"attr":{"const":"value"},"equals_input":{"const":true}},"required":["attr","equals_input"],"additionalProperties":false}
         ]},"timeout_ms":{"type":"integer","minimum":50,"maximum":5000}},"required":["op","target","check"],"additionalProperties":false}
     ]}}},"required":["scope","rev","steps"],"additionalProperties":false}},
-  {"name":"inspect_region","description":"仅查询授权窗口中的指定区域，优先本地 OCR。","inputSchema":{"type":"object","properties":{"scope":{"type":"string","minLength":1,"maxLength":64},"rev":{"type":"integer","minimum":1},"ref":{"type":"string","minLength":1,"maxLength":64},"mode":{"enum":["ocr","crop"]}},"required":["scope","rev","ref","mode"],"additionalProperties":false}}
+  {"name":"inspect_region","description":"Phase 3 视觉兜底：查询授权窗口中的指定区域。默认仅执行本地 Apple Vision OCR；crop 模式需单次显式授权，支持 Set-of-Mark 网格标注。","inputSchema":{"type":"object","properties":{"scope":{"type":"string","minLength":1,"maxLength":64},"rev":{"type":"integer","minimum":1},"ref":{"type":"string","minLength":1,"maxLength":64},"mode":{"enum":["ocr","crop"],"default":"ocr"},"grid_overlay":{"type":"boolean","default":true},"max_edge":{"type":"integer","minimum":256,"maximum":1024,"default":1024}},"required":["scope","rev","ref"],"additionalProperties":false}}
 ]
 """#
 
-    /// PTC-compatible projection of the same Phase 1 v0.4 contract that conforms to DSH `dsh-tools/json-schema`
-    /// (`type/oneOf/properties/required/additionalProperties/items/enum/const + description`) so `jsonSchemaToTs`
-    /// renders exact TypeScript SDK types instead of `unknown`, while the Swift executor enforces all string/range/regex bounds.
-    public static let ptcCompatiblePhase1ToolsJSON = #"""
+    /// Backward-compatible alias for earlier callers/tests.
+    public static var verbatimV04AllToolsJSON: String { verbatimV05AllToolsJSON }
+
+    /// PTC-compatible projection of the v0.5 contract conforming strictly to DSH `dsh-tools/json-schema`
+    /// (`type/oneOf/properties/required/additionalProperties/items/enum/const + description/default`)
+    /// with `type` and `oneOf` mutually exclusive on the same node, and every `const` having same-node `type`.
+    public static let ptcCompatibleToolsJSON = #"""
 [
-  {"name":"app_control","description":"列出已授权窗口，或选择一个任务窗口。","inputSchema":{"type":"object","properties":{
+  {"name":"app_control","description":"列出已授权窗口，或选择一个任务窗口（Phase 2 支持区分只读来源窗口与写入目标窗口）。","inputSchema":{"type":"object","properties":{
     "op":{"type":"string","enum":["list","select"]},
-    "window":{"type":"string","description":"op='select' 时必填（1..64 字符窗口别名）；op='list' 时禁止传入"}
+    "window":{"type":"string","description":"op='select' 时必填（1..64 字符窗口别名）；op='list' 时禁止传入"},
+    "access":{"type":"string","enum":["read","write"],"default":"write","description":"Phase 2 读写权限隔离：read 为只读来源窗口，write 为写入目标窗口"}
   },"required":["op"],"additionalProperties":false}},
   {"name":"observe","description":"查询任务相关控件；提供基线版本时优先返回变化。","inputSchema":{"type":"object","properties":{"scope":{"type":"string","description":"1..64 chars scope handle"},"query":{"type":"string","description":"1..100 chars query"},"since":{"type":"integer","description":"baseline rev >= 1"}},"required":["scope","query"],"additionalProperties":false}},
-  {"name":"act","description":"按 AX 属性定位并验证。submit 仅限已授权搜索，不接受按键，异常即停。","inputSchema":{"type":"object","properties":{
+  {"name":"act","description":"按可观测属性定位并执行验证。高危动作由本地独立弹窗确认，不接受裸按键或盲坐标，异常即停。","inputSchema":{"type":"object","properties":{
     "scope":{"type":"string","description":"1..64 chars scope handle"},
     "rev":{"type":"integer","description":"snapshot rev >= 1"},
     "steps":{"type":"array","description":"1..24 linear steps","items":{"oneOf":[
@@ -144,10 +265,13 @@ public enum ProtocolSchema {
         "editable":{"type":"boolean"},
         "enabled":{"type":"boolean"}
       },"required":["role"],"additionalProperties":false}},"required":["op","where"],"additionalProperties":false},
+      {"type":"object","properties":{"op":{"type":"string","const":"find_visual"},"vref":{"type":"string","description":"Phase 3 视觉句柄 (如 v1 或 g5)"}},"required":["op","vref"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"type":"string","const":"assert_unique"}},"required":["op"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"type":"string","const":"do"},"action":{"type":"string","const":"open"}},"required":["op","action"],"additionalProperties":false},
+      {"type":"object","properties":{"op":{"type":"string","const":"do"},"action":{"type":"string","const":"click"}},"required":["op","action"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"type":"string","const":"do"},"action":{"type":"string","const":"fill"},"text":{"type":"string","description":"1..2000 chars"}},"required":["op","action","text"],"additionalProperties":false},
-      {"type":"object","properties":{"op":{"type":"string","const":"do"},"action":{"type":"string","const":"submit"},"intent":{"type":"string","const":"search"}},"required":["op","action","intent"],"additionalProperties":false},
+      {"type":"object","properties":{"op":{"type":"string","const":"do"},"action":{"type":"string","const":"scroll"},"direction":{"type":"string","enum":["up","down","left","right"]},"amount":{"type":"string","enum":["small","half","page"],"default":"half"}},"required":["op","action","direction"],"additionalProperties":false},
+      {"type":"object","properties":{"op":{"type":"string","const":"do"},"action":{"type":"string","const":"submit"},"intent":{"type":"string","enum":["search","send","form_submit","delete","confirm"]}},"required":["op","action","intent"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"type":"string","enum":["await","verify"]},
         "target":{"oneOf":[
           {"type":"string","const":"last_action"},
@@ -171,22 +295,44 @@ public enum ProtocolSchema {
 ]
 """#
 
-    /// Returns the MCP `tools/list` tools array. By Appendix A2, `inspect_region` is NOT registered before the visual phase.
-    public static func toolsList(includeVisualInspect: Bool = false, ptcCompatible: Bool = false) throws -> [JSONValue] {
+    /// Backward-compatible alias.
+    public static var ptcCompatiblePhase1ToolsJSON: String { ptcCompatibleToolsJSON }
+
+    /// PTC-compatible `inspect_region` tool definition (conforms to DSH `jsonSchemaToTs` subset).
+    public static let ptcCompatibleInspectRegionJSON = #"""
+{"name":"inspect_region","description":"Phase 3 视觉兜底：仅查询授权窗口中的指定区域，默认本地 OCR；crop 需显式授权，支持 SoM 网格标注。","inputSchema":{"type":"object","properties":{"scope":{"type":"string","description":"1..64 chars scope handle"},"rev":{"type":"integer","description":"snapshot rev >= 1"},"ref":{"type":"string","description":"1..64 chars element handle or 'window'"},"mode":{"type":"string","enum":["ocr","crop"],"default":"ocr","description":"默认 ocr，crop 仅限显式视觉截图租约"},"grid_overlay":{"type":"boolean","default":true,"description":"crop 模式下是否叠加 Set-of-Mark 编号网格"},"max_edge":{"type":"integer","default":1024,"description":"crop 模式最大边长 (256..1024)"}},"required":["scope","rev","ref"],"additionalProperties":false}}
+"""#
+
+    /// Returns the MCP `tools/list` tools array.
+    /// `inspect_region` is registered only when `stage >= .p3` or `includeVisualInspect` is true.
+    public static func toolsList(
+        stage: ExecutionStage = .p1,
+        includeVisualInspect: Bool = false,
+        ptcCompatible: Bool = false
+    ) throws -> [JSONValue] {
+        let exposeInspect = (stage >= .p3) || includeVisualInspect
         if ptcCompatible {
-            guard let arr = try JSONValue.parse(ptcCompatiblePhase1ToolsJSON).arrayValue else {
+            guard var arr = try JSONValue.parse(ptcCompatibleToolsJSON).arrayValue else {
                 return []
+            }
+            if exposeInspect, let inspectTool = try? JSONValue.parse(ptcCompatibleInspectRegionJSON) {
+                arr.append(inspectTool)
             }
             return arr
         }
-        guard let allTools = try JSONValue.parse(verbatimV04AllToolsJSON).arrayValue else {
+        guard let allTools = try JSONValue.parse(verbatimV05AllToolsJSON).arrayValue else {
             return []
         }
-        if includeVisualInspect {
+        if exposeInspect {
             return allTools
         }
         return allTools.filter { tool in
             tool.objectValue?["name"]?.stringValue != "inspect_region"
         }
+    }
+
+    /// Backward-compatible overload preserving existing 2-parameter call sites.
+    public static func toolsList(includeVisualInspect: Bool = false, ptcCompatible: Bool = false) throws -> [JSONValue] {
+        try toolsList(stage: includeVisualInspect ? .p3 : .p1, includeVisualInspect: includeVisualInspect, ptcCompatible: ptcCompatible)
     }
 }

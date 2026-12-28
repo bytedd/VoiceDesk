@@ -20,6 +20,8 @@ public struct TaskLease: Sendable, Codable, Equatable {
     public let allowedWindowIds: Set<Int>
     public let allowIsolatedWrite: Bool
     public let allowIsolatedSearchSubmit: Bool
+    public let allowVisualCrop: Bool
+    public let requireSideEffectConfirmation: Bool
     public let expiresAtUptimeNs: UInt64
 
     public init(
@@ -29,6 +31,8 @@ public struct TaskLease: Sendable, Codable, Equatable {
         allowedWindowIds: Set<Int>,
         allowIsolatedWrite: Bool,
         allowIsolatedSearchSubmit: Bool,
+        allowVisualCrop: Bool = false,
+        requireSideEffectConfirmation: Bool = false,
         ttlMs: UInt64,
         nowUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
@@ -38,6 +42,8 @@ public struct TaskLease: Sendable, Codable, Equatable {
         self.allowedWindowIds = allowedWindowIds
         self.allowIsolatedWrite = allowIsolatedWrite
         self.allowIsolatedSearchSubmit = allowIsolatedSearchSubmit
+        self.allowVisualCrop = allowVisualCrop
+        self.requireSideEffectConfirmation = requireSideEffectConfirmation
         self.expiresAtUptimeNs = nowUptimeNs &+ (ttlMs &* 1_000_000)
     }
 
@@ -80,13 +86,97 @@ public final class CancellationGate: Sendable {
     /// Install a short-lived task lease and open the dispatch gate for that generation.
     @discardableResult
     public func grantLease(_ lease: TaskLease) -> UInt64 {
-        lock.withLock { state in
-            state.activeLease = lease
-            state.isDispatchOpen = !lease.isExpired()
+        let (newGen, callbacks) = lock.withLock { state -> (UInt64, [@Sendable () -> Void]) in
+            // A new lease invalidates any previously active dispatch generation so stale in-flight plans stop.
+            state.generation &+= 1
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let remainingNs = lease.expiresAtUptimeNs > nowNs ? (lease.expiresAtUptimeNs - nowNs) : 0
+            let syncedLease = TaskLease(
+                taskId: lease.taskId,
+                sessionId: lease.sessionId,
+                taskGeneration: state.generation,
+                allowedWindowIds: lease.allowedWindowIds,
+                allowIsolatedWrite: lease.allowIsolatedWrite,
+                allowIsolatedSearchSubmit: lease.allowIsolatedSearchSubmit,
+                allowVisualCrop: lease.allowVisualCrop,
+                requireSideEffectConfirmation: lease.requireSideEffectConfirmation,
+                ttlMs: remainingNs / 1_000_000,
+                nowUptimeNs: nowNs
+            )
+            state.activeLease = syncedLease
+            state.isDispatchOpen = !syncedLease.isExpired(at: nowNs)
             state.lastStopReason = nil
             state.lastDispatchedStep = nil
             state.inFlightStep = nil
-            return state.generation
+            if state.dispatchedStepLedger.count > 512 {
+                let prefix = "\(lease.taskId)|"
+                state.dispatchedStepLedger = state.dispatchedStepLedger.filter { $0.hasPrefix(prefix) }
+            }
+            if state.dispatchedSearchLedger.count > 512 {
+                let prefix = "\(lease.taskId)|"
+                state.dispatchedSearchLedger = state.dispatchedSearchLedger.filter { $0.hasPrefix(prefix) }
+            }
+            let cbs = Array(state.waiters.values)
+            state.waiters.removeAll()
+            return (state.generation, cbs)
+        }
+        for cb in callbacks {
+            cb()
+        }
+        return newGen
+    }
+
+    /// Refresh TTL of the active lease without ever reopening a stopped dispatch gate.
+    @discardableResult
+    public func renewLease(
+        taskId: String,
+        sessionId: String,
+        ttlMs: UInt64,
+        nowUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> Bool {
+        lock.withLock { state in
+            guard state.isDispatchOpen,
+                  let lease = state.activeLease,
+                  lease.taskId == taskId,
+                  lease.sessionId == sessionId,
+                  !lease.isExpired(at: nowUptimeNs) else {
+                return false
+            }
+            state.activeLease = TaskLease(
+                taskId: lease.taskId,
+                sessionId: lease.sessionId,
+                taskGeneration: lease.taskGeneration,
+                allowedWindowIds: lease.allowedWindowIds,
+                allowIsolatedWrite: lease.allowIsolatedWrite,
+                allowIsolatedSearchSubmit: lease.allowIsolatedSearchSubmit,
+                allowVisualCrop: lease.allowVisualCrop,
+                requireSideEffectConfirmation: lease.requireSideEffectConfirmation,
+                ttlMs: ttlMs,
+                nowUptimeNs: nowUptimeNs
+            )
+            return true
+        }
+    }
+
+    /// Authorize a read-only window query against the real active lease whitelist (never synthesizes scope).
+    public func authorizeRead(
+        windowId: Int,
+        nowUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> Result<TaskLease, ExecutionErrorCode> {
+        lock.withLock { state in
+            guard state.isDispatchOpen, let lease = state.activeLease else {
+                return .failure(.denied)
+            }
+            if lease.isExpired(at: nowUptimeNs) {
+                state.isDispatchOpen = false
+                state.lastStopReason = .leaseExpired
+                state.activeLease = nil
+                return .failure(.denied)
+            }
+            guard lease.allowedWindowIds.contains(windowId) else {
+                return .failure(.denied)
+            }
+            return .success(lease)
         }
     }
 
@@ -123,7 +213,8 @@ public final class CancellationGate: Sendable {
         stepNumber: Int,
         requiresWrite: Bool,
         searchIdempotencyKey: String? = nil,
-        nowUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+        nowUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds,
+        planId: String = "default"
     ) -> Result<TaskLease, ExecutionErrorCode> {
         lock.withLock { state in
             guard state.generation == expectedGeneration, state.isDispatchOpen else {
@@ -147,7 +238,9 @@ public final class CancellationGate: Sendable {
             if requiresWrite && !lease.allowIsolatedWrite {
                 return .failure(.denied)
             }
-            let stepKey = "\(lease.taskId)|\(lease.taskGeneration)|\(stepNumber)"
+            // A3: deduplicate by (host task ID, plan version/request ID, step number).
+            // Different batches under the same lease carry distinct planIds and do not collide on step 1.
+            let stepKey = "\(lease.taskId)|\(planId)|\(stepNumber)"
             if state.dispatchedStepLedger.contains(stepKey) {
                 return .failure(.denied)
             }

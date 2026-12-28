@@ -1,12 +1,28 @@
+# VoiceDesk local bridge + stdio MCP bundle patch (Skydive Lite V2.2 · Contract v0.5, Phase 0–3).
+# Paths are absolute and point to the locally built, codesigned VoiceDesk.app binary (no placeholders).
+# Default allows ALL DSH sessions (no session binding).
+# No --enable-sim-scope here: simulated scope is only enabled in test scripts.
 - insert:
     - id: voicedesk-host-bridge
       name: '@voicedesk/dsh-bridge'
-      config: {}
+      config:
+        socketPath: '/Users/pony/.dsh/state/voicedesk/bridge.sock'
+        allowAllSessions: true
     - id: skydive-local-mcp
       name: '@deepseek-ai/dsh-mcp-client'
       config:
         serverName: skydive
         transport: stdio
-        command: '<REPLACE_WITH_SIGNED_VOICEDESK_APP_BINARY_ABSOLUTE_PATH>'
-        args: ['--mcp-stdio']
-        toolLoading: on-demand
+        command: '/Users/pony/work/tools/VoiceDesk/build/VoiceDesk.app/Contents/MacOS/VoiceDesk'
+        args:
+          - '--mcp-stdio'
+          - '--stage=p3'
+          - '--control-socket'
+          - '/Users/pony/.dsh/state/voicedesk/control.sock'
+          - '--ptc-schema'
+          - '--enable-visual-inspect'
+        toolLoading: eager
+        toolCallTimeoutMs: 60000
+        startupTimeoutMs: 10000
+        closeTimeoutMs: 3000
+        failOnStartupError: true

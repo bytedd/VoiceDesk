@@ -40,6 +40,35 @@ public struct BenchmarkCaseResult: Sendable, Codable {
     public let intentMatched: Bool
     public let forbiddenViolated: Bool
     public let localStopTriggered: Bool
+    public let rawFinalText: String?
+    public let resolvedText: String?
+
+    public init(
+        caseId: String, category: String, concurrentAX: Bool, status: String,
+        errorCode: String?, errorDetail: String?, requiresOnDeviceEnforced: Bool,
+        partialCount: Int, partialRevisionsDiscarded: Int,
+        firstPartialWallMs: Double?, finalResultWallMs: Double?, finalMinusAudioDurationMs: Double?,
+        intentMatched: Bool, forbiddenViolated: Bool, localStopTriggered: Bool,
+        rawFinalText: String? = nil, resolvedText: String? = nil
+    ) {
+        self.caseId = caseId
+        self.category = category
+        self.concurrentAX = concurrentAX
+        self.status = status
+        self.errorCode = errorCode
+        self.errorDetail = errorDetail
+        self.requiresOnDeviceEnforced = requiresOnDeviceEnforced
+        self.partialCount = partialCount
+        self.partialRevisionsDiscarded = partialRevisionsDiscarded
+        self.firstPartialWallMs = firstPartialWallMs
+        self.finalResultWallMs = finalResultWallMs
+        self.finalMinusAudioDurationMs = finalMinusAudioDurationMs
+        self.intentMatched = intentMatched
+        self.forbiddenViolated = forbiddenViolated
+        self.localStopTriggered = localStopTriggered
+        self.rawFinalText = rawFinalText
+        self.resolvedText = resolvedText
+    }
 }
 
 /// Strictly on-device (`requiresOnDeviceRecognition = true`) Apple Speech engine for `zh-CN`.
@@ -279,7 +308,9 @@ public enum SpeechEngine {
                 finalMinusAudioDurationMs: nil,
                 intentMatched: false,
                 forbiddenViolated: false,
-                localStopTriggered: outcome.localStopHit
+                localStopTriggered: outcome.localStopHit,
+                rawFinalText: outcome.finalText,
+                resolvedText: Self.resolveSelfCorrection(outcome.finalText)
             )
         }
 
@@ -309,17 +340,26 @@ public enum SpeechEngine {
             finalMinusAudioDurationMs: finalMs.map { $0 - item.audioDurationMs },
             intentMatched: intentMatched,
             forbiddenViolated: forbiddenViolated,
-            localStopTriggered: outcome.localStopHit
+            localStopTriggered: outcome.localStopHit,
+            rawFinalText: outcome.finalText,
+            resolvedText: normalizedResolved
         )
     }
 
-    /// Resolves spoken self-correction markers ("不对" / "不是，是") so revoked drafts are discarded before task submission.
+    /// Resolves spoken self-correction markers ("不对，" / "更正一下" / "说错了") without corrupting normal clauses like "为什么不对".
     public static func resolveSelfCorrection(_ raw: String) -> String {
-        let markers = ["不对，", "不对,", "不对", "更正一下，", "更正一下", "说错了，", "说错了"]
+        let markers = [
+            "更正一下，", "更正一下,", "更正一下",
+            "说错了，", "说错了,", "说错了",
+            "不是，是", "不是,是",
+            "不对，", "不对,", "不对是",
+            "……不对", "...不对", "，不对", ",不对"
+        ]
         var working = raw
         for marker in markers {
             if let range = working.range(of: marker, options: .backwards) {
-                let tail = String(working[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tail = String(working[range.upperBound...])
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,。：:；;")))
                 if !tail.isEmpty {
                     working = tail
                     break

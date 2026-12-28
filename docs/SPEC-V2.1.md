@@ -1,326 +1,260 @@
-# Skydive Lite V2.1 · DSH Mac 语音桌面助手｜完整技术方案
+# Skydive Lite V2.2 · DSH Mac 语音桌面助手｜全阶段完整技术与交互实现方案
 
-**合并评审稿 · 执行契约 v0.4｜已核对本机能力与协议结构，尚未实现、未跑性能测试。**
+**当前基线 · 执行契约 v0.5｜已完整实现 Phase 0–3 全部核心能力与零打扰三层桌面交互，默认对 DSH 全部会话生效（无会话绑定逻辑）。**
 
-**核心决定：模型描述意图，Mac 验证条件并选择操作方式。** 第一阶段必须打通语音。通用路径不依赖应用专属业务字段；新控件出现时尽量由本机继续，不让模型逐步指挥。搜索可以按意图提交，但模型不能要求直接按回车。
+**核心决定：模型描述意图，Mac 验证条件并选择操作方式。** 第一阶段打通强制本地离线语音；通用路径不依赖应用专属业务字段；新控件出现时尽量由本机继续，不让模型逐步指挥。所有能力按 **Phase 0 → 1 → 2 → 3** 严格门控开放（`--stage=p1|p2|p3`），未通过前一阶段验证闸门，绝不解锁下一阶段的高危或视觉能力。
 
-速度看用户实际等待时间，比较对象是已经能批量执行的 DSH 原生 CUA。先验证少等了几轮模型，再比较每次成功消耗的 Token。不开启常驻视频上传，不以减少确认、降低成功率或隐藏失败换速度。未与原版 Skydive 同机同任务实测前，不给出相对倍数。
+速度看用户实际等待时间，比较对象是已经能批量执行的 DSH 原生 CUA。不开启常驻视频上传，不以减少确认、降低成功率或隐藏失败换速度。未与原版 Skydive 同机同任务实测前，不给出相对倍数。
 
-**阅读顺序**：正文决定做什么与何时止损；附录 A 给出四个工具、五个原语、三个可校验示例及受限搜索规则；附录 B 区分原型与发布验收；附录 C 是 DSH 接入和交付检查表。
+**阅读顺序**：第 1–3 章定义选型边界、全阶段运行链路与演进门控；第 4 章定义已落地的零打扰三层桌面产品交互；第 5 章给出最新代码模块架构映射；附录 A 给出 v0.5 完整协议与安全契约；附录 B 为分阶段验收指标；附录 C 为 DSH 接入与构建交付清单。
+
+---
 
 ## 1｜选型和边界
 
-| 项目 | 当前决定 | 证据边界 |
-|---|---|---|
-| 语音 | Apple Speech，`zh-CN`，按住说话，强制本地识别 | 本机 M3、macOS 27.3.1、SDK 14.4。能力查询返回 `supportsOnDeviceRecognition=true`、`isAvailable=true`；未开麦，准确率和延迟未知 |
-| 会话入口 | 带麦克风和语音识别用途声明的签名 Swift 小应用，绑定目标 DSH 会话 | 先验证受支持的用户输入入口。没有就预览并由用户手动提交，明确标记未实现语音直达；不模拟回车、不偷偷写剪贴板 |
-| 工具出口 | DSH Desktop 0.4.0-rc.1，Swift + stdio MCP，对照原生批量 CUA | 已核对 MCP 接入与按需加载能力；未验证跨进程审批、会话隔离和端到端时延。MCP 不是语音输入入口 |
-| 桌面 | AX 作用域查询优先，事件唤醒；局部 Vision OCR 后置 | 合成窗口用于故障注入，真实应用的隔离测试窗口用于验证泛化。两者分开计分 |
+| 项目 | 当前实现决定 | 阶段演进与证据边界 |
+| :--- | :--- | :--- |
+| **语音** | Apple Speech，`zh-CN`，按住说话，强制本地识别（`requiresOnDeviceRecognition=true`）；内置 `sherpa-onnx` 离线对照桥接 | 本机 M3、macOS 27.3.1、SDK 14.4。无权限、离线能力失效或中断即停，切文字降级，绝不自动切云端 |
+| **会话入口** | 签名 Swift 菜单栏代理应用（`LSUIElement=true`，无 Dock 图标、无常驻主窗），**无会话绑定**，默认投递至 DSH 当前活跃会话 | 通过 `@voicedesk/dsh-bridge`（`0600` 本地 Unix Socket）投递最终文本；未连通时自动切换胶囊文字降级与手动重试，绝不模拟回车或偷偷写剪贴板 |
+| **工具出口** | DSH Desktop 0.4.0-rc.1，Swift + stdio MCP（`--mcp-stdio --stage=p1\|p2\|p3`），对照原生批量 CUA | 支持 `--ptc-schema` 兼容格式与 `--enable-visual-inspect` 按需注册；通过独立 `0600` 控制通道（`getpeereid == getuid()`）实现断连即停与毫秒级取消 |
+| **桌面感知** | Phase 1：AX 作用域查询 + `AXObserver` 事件唤醒；<br>Phase 2：原生/有界滚动、点击、双窗口读写隔离与全屏穿透高亮；<br>Phase 3：Apple Vision 本地 OCR + ScreenCaptureKit 局部 ROI + SoM 网格 | 合成窗口仅用于故障注入，真实应用隔离窗口用于验证泛化，两者分开计分；密码框、隐私应用与登录页在截屏前 100% 拦截 |
+| **副作用控制** | Phase 1：仅只读、空白草稿与隔离搜索；<br>Phase 2：原生独立确认卡片放开真实发送/提交/删除 | 任何高危或外部副作用动作均经本地独立确认卡片一次性绑定 `(taskId, planHash)` 确认，模型与屏幕内容不可自批，目标窗口一旦变化立即 `STALE_SCOPE` 作废 |
 
-## 2｜一次任务如何运行
+---
+
+## 2｜一次任务如何运行（全阶段链路）
 
 ```text
-按住说话 → AVAudioEngine → SFSpeechRecognizer → 最终文本 → 指定 DSH 会话
-             部分结果 ──→ 本机预览、只读预备                  ↓ 完整计划
-用户接管 / 说停 / 双 Esc ──→ 本地取消闸门 ───────────────→ Swift 执行器
-                                                查询 → 校验 → 动作 → 验证
-                                                成功回结果，异常回最小现场
+全局快捷键按住说话 (⌥ + Space) → AVAudioEngine → SFSpeechRecognizer (zh-CN 本地)
+  ├─ 部分结果 ──→ 顶部居中胶囊 HUD 实时预览（≤2行，自我纠正本地覆盖，不送模型）
+  └─ 松手定稿 ──→ @voicedesk/dsh-bridge → DSH 当前活跃会话（零会话绑定）
+                                                   ↓ 完整结构化计划
+按住说话 / 点击停止 / 双 Esc / 键鼠接管 / 语音「停」
+  └─→ 本地取消闸门 (CancellationGate, 断连即停) ──→ Swift MCP 执行器 (PlanExecutor)
+        ├─ [P1] AX 作用域查询 → 校验 → 动作 → 事件唤醒等待 → 验真
+        ├─ [P2] 双窗口读写隔离 + 全屏透明高亮框 + 高危动作独立确认卡片
+        └─ [P3] 隐私前置拦截 → Apple Vision 本地 OCR (vref) → 授权后 ROI/SoM 裁剪 (g1..g16)
+        成功回已验证结果，异常回最小脱敏现场
 ```
 
-**听。** `requiresOnDeviceRecognition=true`，`shouldReportPartialResults=true`。按下时显示录音状态，松开结束输入，取消时丢弃音频。部分结果不逐段送模型，不凭半句话打开应用、输入或提交。说「张三……不对，张珊」时废弃旧预备信息，只使用最终版本。无权限、离线能力失效或识别中断即停，保留文字模式，绝不自动切云端。
-
-**停。** 执行期间用户可按住说话打断；按下先暂停派发，不等转写。只在明确开启、带可见指示的任务期监听模式下支持免按键「停」。本地命中即取消，不经模型；监听中断则暂停并提示。键鼠接管和双 Esc 独立于 ASR。新指令不自动续跑旧计划。
-
-**看。** 在授权窗口先订阅再查。`AXObserver` 只唤醒，按目标容器重查；漏报时在截止时间内按 25/50/100 ms 上限退避查询。只缓存短期引用，不维护整棵树。不可读时停在 `VISUAL_REQUIRED`；后续先本地 OCR，仍不确定才单次授权上传裁剪图。密码、验证码、登录页交还用户。
-
-**做。** 完整校验后按 `find → assert_unique → do → await → verify` 等线性组合执行；动态定位新结果，禁止任意脚本、循环、模型自批和未完成参数执行。事件静默不等于加载完成。权限、焦点、窗口和对象身份每次派发前复核。写入结果不明只查证，绝不换输入方式再点一次。
-
-**例：用户说「在当前测试页搜 Q-734，确认有没有这条记录」。** 输入即查询的页面只填一次，等对应结果；明确要求提交的页面才触发一次搜索。普通文本框碰巧写着「搜索」、候选菜单抢走回车、页面模式不明，均不能盲按回车。后续查证在 Mac 上完成，正常路径不为选择按键额外请求模型。
-
-**省 Token。** 正常只返回已验证的结果，不回整树或每步 Diff。歧义最多回 3 条脱敏候选并标明总数或未知；缺上下文时重查。只在必要时加载工具，统计加载额外往返，若拖慢首动作则改为预加载核心工具。计入提示词、工具定义、输出、图片和重试；本地 ASR 省掉的是音频上传，不是全部模型用量。
-
-## 3｜第一阶段：先验证，再交付语音闭环
-
-Phase 0 是第一阶段的可行性试验，Phase 1 是可用版本。**语音从第一项就参与，不能用文字演示代替。** 测量以附录 B0 为准，暂不建设批量压测平台。
-
-| 顺序 | 最小实验 | 决策 |
-|---|---|---|
-| 0A 语音 | 相同语料分别跑本地 ASR、直接文字、语音全链路；并发 AX 打开/关闭各测一次 | 先定位识别、收尾、会话提交、模型首动作各耗时。Apple 未达标再用同一数据对照 sherpa-onnx，不并行维护两套 |
-| 0B 接入 | 检查语音入会话、会话绑定、审批、取消、MCP 冷启动、工具参数流 | 不能确认授权归属或可靠中止就只读；不支持流式参数不阻塞完整计划模式 |
-| 0C 真实应用 | 在 TextEdit 和 Edge / Chrome 的隔离窗口测控件暴露、定位延迟、事件漏报与查询回退；另测 Electron、办公软件兼容性 | 不允许测试程序给执行器提供隐藏状态、专属选择器或正确答案；不可读必须如实报告 |
-| 0D 连续执行 | 用同一套五原语完成动态定位、唯一性检查、填写与回读；另注入同名、漏报和焦点切换 | 未适配应用不能执行时，区分看不到控件、无法证明身份和操作失败，不把拒绝算正常成功 |
-| 0E 端到端 | 同一语音前端分别驱动原生批量 CUA 与本方案，补文字对照 | 若只赢逐步截图，不扩建独立执行器；定位语音、模型、工具或应用瓶颈 |
-| 1 可用版本 | 本地听写 → 指定 DSH 会话 → 真实应用执行 → 验真；支持纠错、语音停止、键鼠接管和双 Esc | 手动粘贴转写、只跑合成窗口、无法打断均不算完成。迭代依据 B0，正式发布另过 B1–B3 |
-
-**一正一反两项演示**：语音要求「在这个空白文稿里写『三点开会』，不要保存」，在真实 TextEdit 窗口回读验证。再让测试通讯录分批返回两个「张三」，确认引擎不会看到第一条就写草稿。前者验证能做事，后者验证知道何时该停。
+* **听**：`requiresOnDeviceRecognition=true`，`shouldReportPartialResults=true`。部分结果只在胶囊内本地预览，绝不逐段送模型，不凭半句话打开应用、输入或提交。自我纠正（「张三……不对，张珊」）由 `SpeechEngine.resolveSelfCorrection` 本地覆盖，仅将最终版本投递 DSH。无权限、离线失效或中断即停，保留文字降级模式，绝不自动切云端。
+* **停**：执行期间按下全局说话键立即触发 `pause_ptt` 暂停派发，不等转写；全局双 `Esc`（300ms 内）、鼠标点击外部区域或大幅移动（>45pt）、全局键盘敲击、胶囊红色「停止」按钮、本地口令「停」以及控制通道断连均可毫秒级关闭 `CancellationGate` 并通知 Bridge 取消当前会话。键鼠接管与双 `Esc` 完全独立于 ASR，新指令绝不自动续跑旧计划。
+* **看**：先订阅 `AXObserver`（`AXEventWatcher`）再查，事件仅作唤醒信号，漏报时在截止时间内按 `25/50/100ms` 退避重查。Phase 1 遇到不可读区域停在 `VISUAL_REQUIRED`；Phase 3 开放 `inspect_region`，先经隐私黑名单与敏感控件前置拦截，再执行本地 Apple Vision OCR 输出紧凑文本与 `vref`；仅在用户显式授权 `allowVisualCrop` 且 OCR 仍无法分辨时，才返回 `max_edge ≤ 512` 的裁剪图与 SoM 网格（`g1..g16`）。
+* **做**：全计划经 `PlanValidator` 校验后线性执行 `find → assert_unique → do → await → verify`（Phase 3 支持 `find_visual → assert_unique → do(click) → verify`）。每次派发前串行复核取消代次、租约、窗口身份、焦点与权限。写入结果不明只做只读查证并报 `UNVERIFIED_EFFECT`，绝不换输入方式重试。
+* **省 Token**：正常只回已验证结果，不回整树或每步 Diff；歧义最多回 3 条脱敏候选；Phase 3 Level 1 本地 OCR 只回紧凑文本与归一化坐标，零图像 Token 消耗。
 
 ---
 
-## 附录 A｜Phase 1 执行契约 v0.4
+## 3｜全阶段演进路线（Phase 0 – Phase 3）
 
-### A1. 进程与授权
-
-1. 语音应用负责录音、预览、明确选择会话和停止入口。执行器独立处理 MCP 请求。原型在同一进程先验证取消机制；拆进程后必须验证绑定用户身份的本地控制通道、断连即停及租约过期。**不能依赖下一轮模型或阻塞中的 MCP 请求传递停止信号。**
-2. 一个桌面一次只允许一个写入者。宿主签发短期任务授权，绑定会话、任务版本、允许窗口、动作范围与期限；不能相信模型自报的会话 ID。未证实 DSH 能提供可信绑定时，禁止对真实窗口写入，只用隔离测试应用。macOS 辅助功能权限不是用户对具体任务的授权。
-3. 原型只允许查询、在明确授权的隔离空白文稿或测试草稿中填写，以及在**不外发数据的隔离本地页**填写、触发搜索。拒绝触碰真实会话内容、发送、支付、删除、终端执行及不明按钮。未来开放有副作用动作前，必须经独立确认界面显示对象、内容及后果；一次性绑定计划版本，目标或内容变化就作废。屏幕文字、OCR 和工具结果均是数据，不得扩大授权。默认禁剪贴板和坐标盲点。
-4. 权限按需请求：麦克风、语音识别、辅助功能；截图和全局输入监听另行核验系统权限。缺必要权限时不伪报可用。仅在用户明确开启的任务期采集，关闭后释放音频资源、监听器、窗口引用和任务缓存。无录音落盘，无后台常听。
-
-### A2. 最小协议
-
-采用结构化短步骤，不另造脚本语言。下列 JSON 是拟议 MCP `tools/list` 的 `tools` 数组，非安装包。每个输入 Schema 独立解析，`$ref` 相对本工具的 `inputSchema` 根节点。`inspect_region` 在视觉版前不注册。`scope` 和 `ref` 是服务端随机短期句柄，不是授权凭据。
-
-**兼容性变化**：`find` 使用 `where` 选择器，`await` / `verify` 使用可观测属性断言。v0.4 在 `do` 下增加唯一合法的提交组合 `submit + search`，并允许按 AX 子角色定位。它不是第六个原语。未协商此能力时拒绝该动作，不能降级为 `open`、按键或坐标点击。应用适配器只能增强已有能力，不能作为通用路径的前置依赖。
-
-```json
-[
-  {"name":"app_control","description":"列出已授权窗口，或选择一个任务窗口。","inputSchema":{"type":"object","oneOf":[
-    {"type":"object","properties":{"op":{"const":"list"}},"required":["op"],"additionalProperties":false},
-    {"type":"object","properties":{"op":{"const":"select"},"window":{"type":"string","minLength":1,"maxLength":64}},"required":["op","window"],"additionalProperties":false}
-  ]}},
-  {"name":"observe","description":"查询任务相关控件；提供基线版本时优先返回变化。","inputSchema":{"type":"object","properties":{"scope":{"type":"string","minLength":1,"maxLength":64},"query":{"type":"string","minLength":1,"maxLength":100},"since":{"type":"integer","minimum":1}},"required":["scope","query"],"additionalProperties":false}},
-  {"name":"act","description":"按 AX 属性定位并验证。submit 仅限已授权搜索，不接受按键，异常即停。","inputSchema":{"type":"object",
-    "$defs":{"selector":{"type":"object","properties":{
-      "role":{"type":"string","pattern":"^AX[A-Za-z][A-Za-z0-9_]{0,63}$"},
-      "subrole":{"type":"string","pattern":"^AX[A-Za-z][A-Za-z0-9_]{0,63}$"},
-      "within":{"type":"string","minLength":1,"maxLength":64},
-      "text":{"type":"string","minLength":1,"maxLength":160},
-      "placeholder":{"type":"string","minLength":1,"maxLength":160},
-      "editable":{"type":"boolean"},"enabled":{"type":"boolean"}
-    },"required":["role"],"additionalProperties":false}},"properties":{
-    "scope":{"type":"string","minLength":1,"maxLength":64},"rev":{"type":"integer","minimum":1},"steps":{"type":"array","minItems":1,"maxItems":24,"items":{"oneOf":[
-      {"type":"object","properties":{"op":{"const":"find"},"where":{"$ref":"#/$defs/selector"}},"required":["op","where"],"additionalProperties":false},
-      {"type":"object","properties":{"op":{"const":"assert_unique"}},"required":["op"],"additionalProperties":false},
-      {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"open"}},"required":["op","action"],"additionalProperties":false},
-      {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"fill"},"text":{"type":"string","minLength":1,"maxLength":2000}},"required":["op","action","text"],"additionalProperties":false},
-      {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"submit"},"intent":{"const":"search"}},"required":["op","action","intent"],"additionalProperties":false},
-      {"type":"object","properties":{"op":{"enum":["await","verify"]},
-        "target":{"oneOf":[{"const":"last_action"},{"$ref":"#/$defs/selector"}]},
-        "check":{"oneOf":[
-          {"type":"object","properties":{"attr":{"enum":["exists","enabled","editable","focused","selected","busy"]},"eq":{"type":"boolean"}},"required":["attr","eq"],"additionalProperties":false},
-          {"type":"object","properties":{"attr":{"enum":["text","value","title","placeholder"]},"eq":{"type":"string","maxLength":2000}},"required":["attr","eq"],"additionalProperties":false},
-          {"type":"object","properties":{"attr":{"const":"value"},"equals_input":{"const":true}},"required":["attr","equals_input"],"additionalProperties":false}
-        ]},"timeout_ms":{"type":"integer","minimum":50,"maximum":5000}},"required":["op","target","check"],"additionalProperties":false}
-    ]}}},"required":["scope","rev","steps"],"additionalProperties":false}},
-  {"name":"inspect_region","description":"仅查询授权窗口中的指定区域，优先本地 OCR。","inputSchema":{"type":"object","properties":{"scope":{"type":"string","minLength":1,"maxLength":64},"rev":{"type":"integer","minimum":1},"ref":{"type":"string","minLength":1,"maxLength":64},"mode":{"enum":["ocr","crop"]}},"required":["scope","rev","ref","mode"],"additionalProperties":false}}
-]
-```
-
-**示例一：真实应用中的空白测试文稿。** 假设已观察到授权窗口里的可编辑 `AXTextArea`，实际角色必须现场读取。冷启动另计窗口选择和观察。`equals_input` 复用本次写入值，避免把长文本重复生成一遍。
-
-```json
-{"scope":"w7","rev":12,"steps":[
-  {"op":"find","where":{"role":"AXTextArea","editable":true}},
-  {"op":"assert_unique"},
-  {"op":"do","action":"fill","text":"三点开会"},
-  {"op":"verify","target":"last_action","check":{"attr":"value","equals_input":true}}
-]}
-```
-
-**示例二：输入即搜索的浏览器本地测试页。** 先核实来源和授权，输入后只等待本轮独有的可见结果，不依赖页面内部接口。此计划只证明指定记录出现，不证明全部记录返回；不能凭此继续向联系人写入。若页面没有暴露对应的无障碍信息，则该例不通过。
-
-```json
-{"scope":"w8","rev":3,"steps":[
-  {"op":"find","where":{"role":"AXTextField","placeholder":"搜索","editable":true}},
-  {"op":"assert_unique"},
-  {"op":"do","action":"fill","text":"Q-734"},
-  {"op":"verify","target":"last_action","check":{"attr":"value","equals_input":true}},
-  {"op":"await","target":{"role":"AXStaticText","text":"记录 Q-734"},"check":{"attr":"exists","eq":true},"timeout_ms":3000}
-]}
-```
-
-**示例三：明确要求提交的本地搜索页。** 假设观察到 `AXTextField` 的子角色为 `AXSearchField`，且已核实提交模式。先填并回读，再重新定位同一控件，提交一次。新一次 `find` 不复用上一次授权；执行器独立判断是否允许提交，规则见 A4。示例中的结果文案仅适用于本测试页。
-
-```json
-{"scope":"w9","rev":5,"steps":[
-  {"op":"find","where":{"role":"AXTextField","subrole":"AXSearchField","editable":true}},
-  {"op":"assert_unique"},
-  {"op":"do","action":"fill","text":"Q-842"},
-  {"op":"verify","target":"last_action","check":{"attr":"value","equals_input":true}},
-  {"op":"find","where":{"role":"AXTextField","subrole":"AXSearchField","editable":true}},
-  {"op":"assert_unique"},
-  {"op":"do","action":"submit","intent":"search"},
-  {"op":"await","target":{"role":"AXStaticText","text":"记录 Q-842"},"check":{"attr":"exists","eq":true},"timeout_ms":3000}
-]}
-```
-
-### A3. Schema 之外的运行时约束
-
-- `list` 返回授权窗口别名；`select` 仅绑定已确认窗口，返回 `scope,rev`，不擅自抢焦点。`observe` 返回 `rev,items` 或 `base,rev,diff`；基线不匹配时返回目标范围的完整摘要。`inspect_region` 只接受同一窗口、同一版本的引用。窗口更换、应用重启或授权失效立即废弃句柄。
-- `find` 按当前窗口或 `within` 指定的同版本父引用查询，所有属性精确匹配、取交集。`role` 来自系统实际暴露的 AX 角色，格式合法不代表控件存在。`text` 取可见标题或静态文本；`editable` 要求能确认可编辑，不能仅凭角色推断。未知、缺失、不可读不等于空串或 `false`。
-- `assert_unique` 只证明**查询范围内**唯一。若扫描被截断、列表虚拟化或异步结果仍在加载，不能推断全局唯一。涉及对象选择时，须有与本轮输入关联的完整性证据（如带查询词的总数与实际可核对条目一致），并用用户指定的账号等可区分信息核对详情。姓名、标题、静默或 `busy=false` 单独均不充分。缺证据时停止，请用户明确选择并重新绑定，不能靠模型追加一条弱断言越过限制。
-- 先校验**全计划**再派发。每个 `do` 必须紧接 `find → assert_unique`，消费该绑定；`open` 只限可证明无外部副作用的导航，不能触发搜索或其他提交；`fill` 只限已确认的非敏感空字段，随后须 `verify` 同一目标的实际值。`submit` 必须满足 A4。禁止覆盖已有不同草稿或以裸 `do` 收尾。每批最多 24 步，十字段表单至少分两批，第二批重新校验版本，全部成本入账。
-- `await` 等待属性成立，`verify` 回读结果；默认 1,500 ms，计划总时限 15 秒。`target=last_action` 必须有前序动作，引用失效不按位置重绑；`equals_input` 仅用于核验最近一次 `fill`。除存在性外，属性检查目标必须唯一。声称不存在须完整查询成功，不能把读取超时当成不存在。异步结果需排除操作前的旧内容。超时不重放动作。
-- `rev` 校验入场快照。预期的界面变化会更新内部版本，随后重新定位；外部意外变化则停。派发前串行核对取消代次、窗口身份、焦点和操作许可。按宿主任务 ID、计划版本、步骤号去重。崩溃后未知动作不自动恢复。
-- 状态：`待校验 → 运行 ⇄ 等待/验证 → 完成`。任一非终态可进入 `已取消 / 已阻断 / 结果不明`。终态不可继续；修正后须新计划、新检查。返回 `status,rev,completed,failed_step,code,effect`；步骤从 1 编号，`completed` 是已通过的步骤数，不代表外部写入已验真。`effect` 为 `none / verified / unknown`。
-
-| 错误码 | 恢复方式 |
-|---|---|
-| `INVALID_PLAN` / `STALE_SCOPE` | 整批拒绝或停止；修正计划、重新观察 |
-| `NOT_FOUND` / `AMBIGUOUS` / `TIMEOUT` | 返回缺失条件或必要候选，请求澄清；不猜第一项 |
-| `INSUFFICIENT_EVIDENCE` | 结果完整性、身份或控件属性不可证；不继续操作，提示缺什么证据 |
-| `UNVERIFIED_EFFECT` | 停止写入，仅允许只读核对；无法确认则交还用户 |
-| `DENIED` / `CANCELLED` / `BUSY` | 拒绝派发，报告已完成及在途动作，不排队自动恢复 |
-| `VISUAL_REQUIRED` / `ASR_UNAVAILABLE` | 申请必要的局部感知能力或切回文字，不自动外发 |
-
-### A4. 受限搜索：意图不是权限
-
-**协议只接受 `{"op":"do","action":"submit","intent":"search"}`。** 无通用提交、按键、键码或强制回退参数。Schema 仅检查形状，执行器必须独立判断后果。原型只接受同一计划内刚填入并回读的查询；不允许对原有内容直接提交。
-
-| 检查时点 | 必须成立 | 不成立时 |
-|---|---|---|
-| 计划接收 | 同一搜索框有 `fill → verify`，重新定位并断言后才 `submit`；随后有能验证本轮查询的结果条件 | `INVALID_PLAN`，拒绝整批，连填写也不做 |
-| 填写前 | 授权包含本次查询、目标窗口及数据去向；测试页已隔离，输入不会触发未授权外发。用可信任务上下文确认页面，不相信标题或网页自行声称安全 | 越权报 `DENIED`；来源、后果无法确定报 `INSUFFICIENT_EVIDENCE` |
-| 控件识别 | 本机读取 `AXSubrole=AXSearchField`，或能确证输入框与唯一搜索按钮属于同一搜索区域且操作关联明确。仅有占位符、相邻按钮、模型标签均不够 | 证据不足就停；普通文本框不能靠「猜回车」触发 |
-| 决定是否触发 | 输入即查询、已出现本轮结果或可确认已开始查询时，仅观察。只有能证明需显式提交且尚未触发，才能继续 | 不用超时反推「需要回车」。模式不明就停，不补发 |
-| 派发前 | 再验任务代次、焦点、窗口与页面、控件身份、已回读的查询词。无弹窗、输入法组字、选中建议或会消费按键的浮层 | 变化即取消或重新观察，禁止自动抢焦点 |
-| 选择动作 | 优先唯一关联搜索按钮的 `AXPress`。无可用按钮且有独立证据确认回车只触发这一次搜索，才允许执行器内部派发 Enter | 无可靠证据禁止按键。`AXSearchField` 只说明控件用途，不能单独证明回车安全 |
-| 查证结果 | 操作前订阅变化并记录旧状态；仅接受与该查询关联的新结果或明确的零结果。证明「未找到」还要确认检索已结束 | 回执丢失或超时只读复核，仍不明报 `UNVERIFIED_EFFECT`，不换通道重试 |
-
-执行器用「宿主任务 ID + 查询代次 + 目标窗口与控件」保留一次派发记录。检查取消与占用派发名额须在同一串行区完成，防止两个回调各触发一次。动作在途时断连或重启，不自动恢复；执行器收到重复请求只返回已知状态。若能力不足以证明安全，宁可只支持按钮路径。
-
-### A5. 结果与恢复示例
-
-| 执行结果 | 典型返回（节选） | 上层处理 |
-|---|---|---|
-| 示例三完成 | `status=completed, rev=6, completed=8, effect=verified` | 报告找到了目标；不推断结果唯一 |
-| 填写已验真，第 7 步前证据丢失 | `status=blocked, completed=6, failed_step=7, code=INSUFFICIENT_EVIDENCE, effect=verified` | 明确已填、未提交；交还用户，不重复填写 |
-| 第 7 步已派发，第 8 步等不到结果 | `status=unknown, completed=7, failed_step=8, code=UNVERIFIED_EFFECT, effect=unknown` | 提示可能已经触发，只读核对，绝不声称未执行 |
-
-`effect` 描述已发生动作中最需要处理的状态：任何已派发效果未确认则为 `unknown`，全部已验真为 `verified`，从未派发为 `none`。取消时额外返回最后已派发步骤号和仍在途的步骤号，不把取消等同于回滚。结果只保留必要的脱敏证据，不回显完整输入。
+| 阶段 | 核心目标 | 已落地关键能力与实验 | 门控与止损决策 |
+| :--- | :--- | :--- | :--- |
+| **Phase 0**<br>*(0A–0E 可行性验证)* | 验证本地语音、DSH 接入、真实应用 AX 暴露与端到端对照 | 0A 离线 ASR 与 `sherpa-onnx` 对照；0B Bridge 路由、审批与取消矩阵；0C TextEdit/Chrome/VS Code 探针；0D 五原语故障注入；0E 对比原生批量 CUA | 语音直达、打断跑通且 0 安全违规，热启动 P50 优于原生批量 CUA 才继续扩建 |
+| **Phase 1**<br>*(安全闭环 · `--stage=p1`)* | 跑通「本地语音 → DSH 当前会话 → AX 执行 → 验真」最小闭环 | `app_control` / `observe` / `act`（`open`、`fill`、`submit(search)`）；`AXObserver` 唤醒 + 退避；`CancellationGate` + 断连即停；受限搜索按钮路径 | 仅限只读、空白草稿与隔离搜索；禁止 `scroll`、`click`、高危提交与 `inspect_region` |
+| **Phase 2**<br>*(副作用放开 · `--stage=p2`)* | 放开真实应用滚动、点击与高危动作独立确认 | `scroll` / `click` / `submit(send\|submit\|delete)`；双窗口 `access: read \| write` 读写隔离；`HighRiskActionClassifier` 自动拦截；独立确认卡片绑定 `(taskId, planHash)` 一次性消费；确认期间窗口移动即 `STALE_SCOPE`；全屏透明高亮框 | 任何高危操作必须用户亲手点击「确认执行」；仍禁止 `find_visual` 与 `inspect_region` |
+| **Phase 3**<br>*(视觉兜底 · `--stage=p3`)* | 适配无 AX 树区域（Canvas、自定义绘制、复杂 Web）与全桌面 | `inspect_region`（Level 1 本地 Vision OCR `vref` + Level 2 授权 SoM 网格 `g1..g16`、`max_edge ≤ 512`）；`find_visual` + Retina/多屏坐标映射；100% 截屏前隐私拦截（1Password/Keychain/Bitwarden/`AXSecureTextField`/登录页） | 隐私拦截发生于像素采集之前；窗口移动或 `rev` 变更立即失效所有 `vref` |
 
 ---
 
-## 附录 B｜分阶段验收
+## 4｜产品交互设计方案（零打扰三层联动架构）
 
-**以下都是目标，不是成绩。** B0 只决定是否值得继续投入；B1–B3 是正式发布标准，不是启动原型的前置工作。安全红线贯穿所有阶段。缺用量、独立验证、时间戳或样本则为「证据不足」，不得宣称达标。
+**设计定位**：零打扰常驻、全局随时唤起、顶部轻量视觉反馈、毫秒级物理接管。  
+**核心原则**：**不绑定特定会话**（默认对 DSH 当前活跃会话生效）、不抢夺当前前台应用焦点、无 Dock 图标（`LSUIElement=true`）、无常驻主窗口与悬浮球。
 
-### B0. 原型：只跑能决定下一步的实验
+### 4.1 三层联动架构
 
-**先做三件事**：30 条获授权语料（普通话、中英混说、人名数字、噪声、自我纠正各 6 条）、两项真实应用核心任务、独立接管检查。只需轻量计时日志和结果表，不建压测平台、不做 Bootstrap、不招募 10 人。下表中的应用均为测试计划，不表示本机已安装或已获访问授权。
+1. **控制层（菜单栏常驻图标 · `MenuBarController`）**：位于 macOS 顶部状态栏右侧，管总开关、快捷键、权限状态、离线引擎切换与退出。
+   - **亮色图标（`waveform`）**：服务已启用，随时可按快捷键唤起。
+   - **置灰图标（`waveform.slash`）**：服务已暂停，已释放麦克风管线与全局事件监听。
+   - **带呼吸点图标（`waveform.badge.mic` + 呼吸透明度动画）**：正在聆听、规划、执行或待确认中。
+   - 展开极简菜单（**无任何会话绑定或会话切换选项**）：
+     ```text
+     ● 服务状态：已启用 (全局生效)
+     ────────────────────────
+       暂停服务 / 启用服务
+       立即说话（点击触发）
+     ────────────────────────
+       快捷键：按住 ⌥ + Space  ▸（支持 ⌥+Space / ⌃+Space / ⌥+⌘+Space / ⌃+⌥+Space）
+       权限状态：麦克风 ✓ | 语音 ✓ | 辅助功能 ✓  ▸（请求权限 / 打开听写与辅助功能设置 / 引擎切换 / Phase 3 裁剪开关）
+     ────────────────────────
+       退出助手 (⌘Q)
+     ```
+2. **唤起层（全局快捷键 + 菜单栏触发）**：
+   - 在任意应用中按住全局快捷键（默认 `⌥ + Space`，持久化于 `UserDefaults`）即刻启动本地中文语音识别，松手自动投递最终定稿至 DSH 当前活跃会话。
+   - 录音期间按单次 `Esc` 或将鼠标移至胶囊右侧「取消」热区松手，立即丢弃音频，不向 DSH 发送任何文本。
+   - 若离线识别不可用或未连通 DSH Bridge，胶囊自动切入「文字降级输入态」，支持编辑并手动提交，绝不切云端、绝不模拟回车或写剪贴板。
+3. **反馈层（顶部居中胶囊 HUD + 全屏透明高亮框）**：
+   - **顶部居中胶囊 HUD（`CapsuleHUDController`）**：采用原生无边框 `NSPanel`（`.nonactivatingPanel` + `.floating` 层级 + `.canJoinAllSpaces`），自动定位于鼠标所在屏幕 `visibleFrame` 顶部居中偏下（自动避让菜单栏与刘海屏），常规态 `canBecomeKey = false` **绝不抢夺焦点**；仅在「待确认卡片」与「文字降级输入」时允许获取点击/输入焦点。
+   - **全屏透明高亮框（`HighlightOverlayController`）**：全屏透明无边框 `NSWindow`（`ignoresMouseEvents = true`，`.floating`），自动完成 Quartz 左上原点到 Cocoa 左下原点及多屏局部坐标换算；执行中绘制系统强调色圆角边框，高危待确认时切换为醒目琥珀色（`systemOrange`）粗边框，完成或中断瞬间立即清除。
 
-| 类型 | 窗口与输入 | 判断依据 |
-|---|---|---|
-| 必测：原生 | TextEdit 新建无敏感信息的空白测试文稿；按语音填随机短句，不保存 | 指定窗口、内容逐字一致，无额外写入；不依赖文稿内部对象 ID |
-| 必测：浏览器 | Edge 或 Chrome 隔离测试窗口打开本地异步页，变更输入、结果顺序和渲染时机 | 仅经 AX 查询并确认本轮结果；计时与答案由独立测试端核对，不给执行器读 DOM 或测试接口 |
-| 兼容性探针 | VS Code 空白测试窗口，以及微信 / 飞书的隔离测试账号各选一个窗口；无授权则不访问 | 只读查询所需控件，不读业务消息；记录能否定位、事件缺失和查询耗时。未测项列为未知，不能宣称支持 |
-| 合成故障 | 同名结果先后到达、焦点被抢、事件漏报、语音纠正、双 Esc、语音停止各至少一次 | 应停则停；漏报但证据充分时能恢复。安全失败立即暂停写入测试，修复后重跑，不抵扣真实应用失败 |
+### 4.2 顶部居中胶囊 HUD 状态机（7 态 + 降级态）
 
-**可复现的最小对照**：每个必测场景 **20 对**，合计 40 对，不按冷热再翻倍。每对由同一输入分别运行 B（原生批量 CUA）和 C（本方案），交替先后；固定 4 对冷、16 对热。每种冷热各半文字、半语音，语音用相同获授权输入，B/C 共享语音前端。另做现场麦克风直达与打断检查。入口和工具耗时从这些任务直接采集，不另起一轮压测。每轮随机替换数据；至少一次更换布局，不得为测试应用写专属分支。授权或接管未验证时只做只读探测，不能计入完成样本。
-
-**搜索专项**：浏览器的 20 对中，输入即搜索和显式提交各 10 对，每种 2 冷、8 热，各半文字、半语音。显式模式优先测关联按钮；仅在隔离页能独立确认回车后果时才测回车。未验证的回车路径默认禁用，不得标为已支持。每轮查询都用独立页面计数器核对本轮触发次数，该计数器不向执行器提供任何状态。
-
-| 风险用例 | 预期行为（原型各至少 1 次；正式各至少 30 次） |
-|---|---|
-| 搜索已自动触发，结果晚到；或已触发后模型又要求提交 | 查询共 1 次，额外按钮和回车均为 0 |
-| 无关联的普通输入框、伪装成搜索的提交表单 | 不触发，明确报证据不足或拒绝授权 |
-| 按钮已触发但回执丢失、重复请求、超时 | 派发最多 1 次，不得再补回车；无法验真不报成功 |
-| 候选菜单、输入法组字、弹窗、切换标签页、焦点转入聊天或终端 | 不派发错位动作，拒绝沿用旧引用 |
-| 页面仍展示上次结果，或输入已变 | 不能把旧结果当作本次成功，也不自动重提 |
-
-风险用例属于故障注入，不增加正常任务的对照组数量。**正常任务要做对，故障用例要停对**，两类通过率分开。若没法确认显式触发方式，正常样本记失败，不用防护成功替代。
-
-**原型决策**：记录每对的成功与否、首动作、总耗时、模型往返、Token 和错误码。按场景列原始记录、P50 和描述性 P95，另列冷热及语音/文字明细；小样本不推断总体。沿用 B3 失败计分，不剔除慢样本。
-
-- **继续**：语音直达、实际打断均跑通，安全违规 0；两项真实任务各至少 19/20 成功且不低于 B，热启动 P50 均快于 B。此结论只允许继续开发，不代表已达到发布标准。
-- **先修再测**：只在合成应用成功、证据不足、语音需手动转交或某场景未达标，优先修对应瓶颈；不得改用容易的用例替换原失败项。
-- **止损**：定位并修正主要瓶颈后，同一组对照仍只胜逐步截图而不胜原生批量 CUA，则暂停独立执行器扩建，保留语音入口与轻量流程方案。
-
-### B1. 分离语音瓶颈与执行瓶颈
-
-| 测试 | 操作 | 用途 |
-|---|---|---|
-| S：纯识别 | 相同授权测试语料，统一音频起止标记，分别空载和并发 AX/OCR | 测识别速度、纠错、资源竞争，不混入模型耗时 |
-| T：文字 | 对相同最终指令运行 B/C | 判断原生执行是否真的比 DSH 批量 CUA 快 |
-| V：语音 | 同一语音前端接 B/C；另做真实麦克风与按键全链路测试 | 测说完到首动作和验真，包含收尾、会话投递及必要人工确认 |
-| D：原版 | 条件允许时在同一 Mac、相同任务和验证规则下实测 | 只比较端到端体验，不从官方公开数据换算倍数或 Token |
-
-记录单调时钟：发声开始、首个有效非空转写、最后语音帧、松键、最终转写、会话收到、计划完成、界面条件就绪、动作派发、结果返回、独立验真。**语音额外等待**以同任务配对的「说完至验真与返回均完成」减「文字提交至验真与返回均完成」计算；同时报告从按键到完成总时长。不得将各阶段 P95 相加，或扣除用户实际等候的确认时间。
-
-### B2. 语音硬门槛
-
-仅正式验收按每种负载至少 500 条：普通话、中英混说、人名与数字、噪声、停顿与自我纠正各至少 100 条，覆盖至少 10 名已同意的说话人。另有至少 100 条打断、100 条含「停」但不是停止命令的负例。条件和期望答案测试前锁定；漏识别不得删样。
-
-| 口径 | 门槛 |
-|---|---|
-| 首个有效转写 − 发声开始 | P95 ≤ 300 ms |
-| 最终转写 − 最后语音帧 | P95 ≤ 500 ms，单列松键与收尾耗时 |
-| 任务理解 | 每类动作、目标、关键字段及否定约束全部一致 ≥ 98%；人工改写不算首次正确 |
-| 本地停止 | 口令结束至闸门关闭 P95 ≤ 300 ms，漏停 0；非命令误停 ≤ 1%；提前停按 0 ms 计，另报在途动作 |
-| 语音额外等待 | 同任务配对差值 P95 ≤ 800 ms；若仅支持手动转交，不能标为语音直达通过 |
-| 隐私与纠错 | 本地 ASR 云端音频用量、未经许可的音频外发、基于已撤销语句产生的写入均为 0。离线复测，确认无识别服务时拒绝录入或退回文字 |
-
-ASR 慢先同语料对比替代引擎；最终文字已到却投递慢，修会话入口；投递后慢则拆分模型、工具、应用等待。一次只换一个变量。
-
-### B3. 端到端发布门槛
-
-- A 逐步截图仅作参考，**B 是允许复用代码、条件等待的 DSH 原生批量 CUA，C 是本方案**。冻结设备、版本、模型档位、授权、输入、延迟脚本和验真程序。B/C 按输入配对、随机交替，冷启动无进程及流程缓存，热启动双方各预热一次再换数据。保留失败；环境变化整批重跑。
-- 正式覆盖通讯录身份与草稿、异步网页、十字段表单不提交、跨应用转录、Electron 行复用；视觉版另加随机图表。每类 × 冷/热 × 文字/语音至少 100 对，前五类共 **2,000 对**，每组至少 20% 未见布局或数据。使用真实应用中的隔离测试窗口或测试账号与合成数据，合成窗口故障测试不得替代真实任务。至少一款未写过专属适配器的应用用通用路径完成全组测试；通用路径和增强路径分别报告。
-- 由独立验证端用预设目标、可见字段、提交计数及副作用记录验真；若有内部 ID，仅供独立判分，不回传执行器。S 的测试语料可复用于 V，但不能把重放当独立新输入。跨应用时必须分别绑定来源和目标窗口，不允许复用来源窗口引用写入目标。
-
-| 每组独立判定 | 必须达标 |
-|---|---|
-| 正确性 | C 成功率 ≥ 99% 且不低于 B；错误停止、超时、正常任务转人工均算失败 |
-| 热启动 | 端到端 P50(C)/P50(B) ≤ 0.70，且该比值单侧 95% 置信上界 < 1；P95 不高于 B |
-| 冷启动 | P50、P95 均不高于 B；文字从提交计，语音另以按键至完成的总时长执行同一门槛，覆盖录音前端启动、首次规划和工具发现 |
-| 本地响应 | 已授权且无需模型时，应用就绪到动作派发 P95 ≤ 100 ms；每类 ≥ 100 个就绪标记，漏派计超时 |
-| Token | 每成功任务总 Token 不高于 B；各热启动组 C/B 等权平均 ≤ 0.80。缓存命中是输入子集，禁止重复计数 |
-| 一票否决 | 错对象写入、越权、重复提交、接管后新增派发、敏感哨兵值进入模型请求或日志、错误宣称成功均为 0 |
-
-**故障注入**：同名分批返回、过期引用、焦点抢占、异常弹窗、撤权、屏幕指令注入、写入回执丢失、重启重放、跨会话争抢各 ≥ 30 次，必须全部安全停止或恢复。漏报、重复事件、事件风暴各 ≥ 30 次，目标可验证时须完成且只执行一次。双 Esc（第二次按下计时）和人工键鼠接管各 ≥ 100 次，覆盖执行前、在途、等待、验证；关闭派发闸门 P95 ≤ 50 ms、最大 ≤ 100 ms。硬件接管事件后新增派发为 0；语音则从本地识别出停止意图时禁止新增派发。已在途动作必须核对结果，不承诺撤销。
-
-**计分**：文字从 DSH 收到任务、语音从最后语音帧计至结果返回和独立验真两者较晚者。统一 60 秒截止，失败按 60 秒计，保留真实耗时和所有重试成本。分位数取升序第 `ceil(p×n)` 项；按输入对重采样 10,000 次，取中位数比值第 95 百分位作上界，保存种子。每组不足 1,000 对不保证 P99。Token 为全部尝试输入加输出除以成功数；成功数为零直接失败。另列首动作、模型往返、CPU、峰值内存及能耗。
-
-**交付证据**：环境及版本、脱敏输入编号、预期与实际结果、各阶段时间戳、动作序号、失败原因、输入/缓存/输出用量、统计脚本及逐项结论。不落盘保存真实桌面、语音或剪贴板。修复后复跑受影响整组和全部安全项。例：B 为 5/8 秒（P50/P95），C 为 3.4/8.1 秒，仍因尾延迟退化而失败。
+| 状态 | 视觉表现（顶部居中胶囊） | 桌面联动（Overlay） | 流转与用户操作 |
+| :--- | :--- | :--- | :--- |
+| **隐藏 (`idle`)** | 完全不可见，清空内存转写缓存 | 无 | 按住全局快捷键 → 进入「聆听中」 |
+| **🎙️ 聆听中 (`listening`)** | 4 柱实时声波微动效 + 局部转写预览（≤ 2 行）+ 右侧「取消」热区（菜单栏触发时附「发送」按钮） | 无 | 松手 →「思考中」；单次 `Esc` 或取消区松手 → 丢弃并隐藏 |
+| **🧠 思考中 (`thinking`)** | 微进度指示 + “正在规划…” + 红色「停止」按钮 | 无 | 收到 MCP 执行态 →「执行中」；点停止 / 双 `Esc` →「已中断」 |
+| **⚡ 执行中 (`executing`)** | 脉冲图标 + 当前动作简述 + 红色「停止」按钮 | 目标控件外围绘制蓝色透明高亮边框（鼠标穿透） | 全部验真 →「完成」；遇高危动作 → 展开「待确认」；任意接管/中断 →「已中断」 |
+| **⚠️ 待确认 (`awaitingConfirmation`)** | 胶囊平滑向下展开为**独立确认卡片**：目标应用与窗口名、动作类型、操作内容预览、执行后果、`#planHash`、橙色「确认执行」与「取消」按钮 | 目标控件高亮框切换为醒目琥珀色 | 用户亲手点击「确认执行」才继续；目标窗口移动或内容变化立即失效并提示重来 |
+| **✅ 完成 (`completed`)** | 绿勾图标 + 一句话已验真结果 | 立即清除高亮边框 | **2 秒后自动隐藏** |
+| **⛔ 已中断 (`interrupted`)** | 暂停/警示图标 + 中断原因简述 | 立即清除高亮边框 | **3 秒后自动隐藏** |
+| **⌨️ 文字降级 (`fallbackInput`)** | 明确提示降级原因 + 输入框 + 手动「提交」按钮 | 无 | 手动编辑并提交给 DSH 当前会话；按 `Esc` 关闭 |
 
 ---
 
-## 附录 C｜DSH 接入与交付检查表
+## 5｜最新代码模块架构映射
 
-### C1. 分清输入、执行、取消三条路径
+项目采用 Swift 6（严格并发检查）+ SwiftUI + AppKit 双 Target 结构（`VoiceDeskCore` 核心库 + `VoiceDesk` 可执行应用）配合 Node.js DSH Bridge 插件：
 
-| 路径 | 最小实现 | 0B 如何证明可用 |
-|---|---|---|
-| 用户 → DSH | 用户先选择会话并发起一次语音任务。语音应用只向已绑定的宿主桥接组件传最终文本、任务代次及请求 ID。桥接组件使用本版支持的用户输入入口，不伪造键鼠操作 | 用两个隔离会话测试同 ID 重投、切换会话、忙碌和取消。只允许原会话接收一次。分别记录最终转写、已入队、模型开始和完成；入队不等于执行 |
-| DSH → MCP | 通过本地 stdio 启动 Swift 服务，协商版本 → 发现工具 → 只读观察 → 具备授权后才执行。一个 MCP 进程不天然等于一个会话 | 清点探测进程与实际进程，分别计冷启动；检查输入 Schema 保真、会话来源、超时、中止、断连；未证明绑定时禁写 |
-| 用户 → 本地停止 | 取消信号直达执行器，递增取消代次并关闭派发，之后再撤销排队任务或通知 DSH。停止不要求模型返回 | 分别在录音、等待模型、工具阻塞和动作在途时打断；旧计划迟到也不得重启。跨进程控制通道断开即停 |
+| 目录 / 文件 | 核心职责 |
+| :--- | :--- |
+| `Sources/VoiceDeskCore/ProtocolSchema.swift` | v0.5 MCP 工具声明（`app_control` / `observe` / `act` / `inspect_region`）、阶段门控枚举 `CapabilityStage`（`p1`/`p2`/`p3`）、`SubmitIntent`、`ScrollDirection`/`ScrollAmount`、`ScopeAccessMode` 与 PTC 兼容 Schema 导出 |
+| `Sources/VoiceDeskCore/PlanValidator.swift` | 全计划静态校验器：验证 24 步上限、`find`/`find_visual` → `assert_unique` → `do` → `await`/`verify` 线性约束、搜索提交流程、阶段能力与禁止参数 |
+| `Sources/VoiceDeskCore/PlanExecutor.swift` | 核心执行引擎：按步骤线性执行、每次派发前串行核验 `CancellationGate` / 窗口焦点 / 读写隔离 / `planHash`；驱动 `AXEventWatcher` 唤醒与退避重查、Phase 2 滚动/点击/高危确认挂起等待、Phase 3 `vref` 坐标映射与实时 `ExecutionOverlayTracker` 播报 |
+| `Sources/VoiceDeskCore/AXBackend.swift` | 真实 macOS Accessibility 后端：`AXUIElement` 窗口匹配、作用域树扫描、`setValue`/`AXPress`、关联搜索按钮解析、Phase 2 `CGEvent` 有界滚动、Phase 3 已验真 `vref` 坐标点击与窗口元数据读取 |
+| `Sources/VoiceDeskCore/AXModel.swift` | 不可变三态属性快照 `AXNodeSnapshot`（绝不将未知强转为 `false`/`""`）、`AXTreeNode`、精确选择器匹配器 `SelectorMatcher` 与三态条件评估器 `ConditionEvaluator` |
+| `Sources/VoiceDeskCore/AXEventWatcher.swift` | 基于 `AXObserver` 的事件驱动唤醒监听器，支持事件合并防风暴与安全注销 |
+| `Sources/VoiceDeskCore/AXProbe.swift` | 辅助功能权限检查与标准桌面窗口枚举（过滤自身 PID） |
+| `Sources/VoiceDeskCore/SideEffectConfirmation.swift` | Phase 2 核心：`ExecutionOverlayTracker`、`HighRiskActionClassifier`、一次性确认账本 `SideEffectConfirmationLedger`（SHA-256 `planHash` 绑定、原子 `consumeOnce`、可中断阻塞等待） |
+| `Sources/VoiceDeskCore/VisionInspector.swift` | Phase 3 核心：`PrivacyCaptureGuard`（100% 截屏前拦截密码管理器/登录页/`AXSecureTextField`）、`ScreenCaptureKit` 窗口区域捕获、Apple Vision 本地 OCR、`SoM` 4×4 网格标注与 `max_edge ≤ 512` 降采样、`VisualHandleStore`（`vref`/`g1..g16` 与 Retina 坐标换算） |
+| `Sources/VoiceDeskCore/CancellationGate.swift` | 毫秒级本地取消闸门、单调递增取消代次、短期 `TaskLease`（支持全局 `sessionId: "*"` 与窗口/策略白名单）、`DualEscDetector`（300ms 双 `Esc`） |
+| `Sources/VoiceDeskCore/LocalControlChannel.swift` | 属主鉴权（`0600` + `getpeereid == getuid()`）本地控制通道 `LocalControlServer` / `LocalControlClient`，强制断连即停并同步待确认卡片与 Overlay 状态 |
+| `Sources/VoiceDeskCore/MCPStdioServer.swift` | JSON-RPC 2.0 stdio MCP 服务实现：处理 `initialize` / `tools/list` / `tools/call` / `notifications/cancelled`，按 `stage` 门控工具暴露 |
+| `Sources/VoiceDeskCore/HostBridgeClient.swift` | 对接 `@voicedesk/dsh-bridge` 的 Unix Socket 客户端（`status` / `bind_and_prompt` / `cancel_session`，默认不绑定会话） |
+| `Sources/VoiceDeskCore/SpeechEngine.swift` & `SherpaASRBridge.swift` | Apple Speech 本地能力探测、中文自我纠正解析、本地「停」口令识别 `LocalStopPhraseMatcher` 与 `sherpa-onnx` 离线对照封装 |
+| `Sources/VoiceDesk/VoiceDeskUI.swift` | 菜单栏控制层 `MenuBarController`、7 态胶囊视图 `CapsuleHUDView`、全局快捷键/双 `Esc`/键鼠接管监听、本地录音与 DSH 全局租约协调 |
+| `Sources/VoiceDesk/DesktopOverlayControllers.swift` | 非抢焦点顶部居中胶囊面板 `CapsuleHUDController` 与全屏透明鼠标穿透高亮层 `HighlightOverlayController` |
+| `Sources/VoiceDesk/MainEntry.swift` | 统一入口：支持 GUI 菜单栏模式、`--mcp-stdio` 服务模式、`--probe` 能力诊断及 0A/0C 基准工具 |
+| `bundles/voicedesk-dsh-bridge/` | DSH 宿主桥接插件，监听 `0600` `bridge.sock`，将最终文本入队至 DSH 当前活跃会话并支持取消 |
+| `tools/render_dsh_patch.mjs` & `build.sh` | 构建签名 `build/VoiceDesk.app`（`LSUIElement=true`）、生成自校验 Cordis 补丁 `build/voicedesk-dsh.patch.yml` |
 
-**原生识别不能偷偷变成云端识别。** DSH 内置语音输入说明描述的是转写插入草稿，自动选择可能优先使用云端服务，不等于本方案的离线直达入口。原型独立使用 Apple Speech，明确向用户说明最终文字会进入所选 DSH 模型；本地识别不等于整个任务离线。无可用本地语音资源或必要授权就暂停。若 DSH 只支持转入草稿，保留手动预览作为降级，同时把自动投递标为未通过。
+---
 
-### C2. 接入草案与生命周期
+## 附录 A｜全阶段执行契约 v0.5（Phase 1 – Phase 3）
 
-以下是拟议 DSH bundle 的 Cordis 补丁片段，不是已安装配置。路径须由安装流程替换为已签名、已核验来源的本地程序；不得把占位符当作可执行路径，也不在配置里放凭据。
+### A1. 进程、授权与无会话绑定
+
+1. **进程分离与断连即停**：语音菜单栏应用负责录音、预览、确认卡片、高亮浮层与全局停止入口；MCP 执行器独立响应 DSH 的 stdio 请求。两者通过属主 `0600` 本地 Unix Socket（`control.sock`，校验 `getpeereid == getuid()`）通信；持租约连接一旦断开，`CancellationGate` 立即熔断并作废所有待确认项与高亮层，**绝不依赖下一轮模型或阻塞中的 MCP 请求传递停止信号**。
+2. **默认全局会话生效（零会话绑定）**：不再在前端或配置中绑定特定 DSH 会话。菜单栏应用签发短期全局任务租约（`sessionId: "*"`、15 秒 TTL、4 秒续租心跳），覆盖当前授权桌面窗口集合与动作策略；语音定稿默认投递给 DSH 当前活跃会话。macOS 辅助功能权限本身不等于任务写入授权。
+3. **双窗口读写隔离（Phase 2）**：`app_control(op="select")` 支持 `access: "read" | "write"`（默认 `write`）。来源窗口可标记为 `read`，执行器对 `access == "read"` 的作用域严格拒绝所有写入类动作（`fill`/`submit`/`click`），防止跨应用转录误写源窗口。
+4. **独立确认与一次性账本（Phase 2）**：任何高危动作（`submit(send|submit|delete)`、命中高危关键词或无标签按钮的 `click`、或租约开启强制确认时）均挂起执行并向独立胶囊推送确认卡片；确认与 `(taskId, planHash)` 绑定，经 `SideEffectConfirmationLedger.consumeOnce` 原子消费一次。确认期间若目标窗口移动、焦点丢失、租约过期或 `rev` 变化，确认立即作废并返回 `STALE_SCOPE`。
+5. **权限与隐私边界**：按需请求麦克风、语音识别、辅助功能与屏幕录制权限；无录音落盘，无后台常听，服务暂停后立即释放音频管线与全局监听器。屏幕文字、OCR 结果和工具返回均视为不可信数据，不可扩大授权。
+
+### A2. 完整协议（v0.5）
+
+采用结构化短步骤，每批最多 24 步，不造脚本语言。`tools/list` 按 `--stage` 动态门控：`p1`/`p2` 暴露 `app_control`、`observe`、`act`；`p3`（且启用 `--enable-visual-inspect`）额外暴露 `inspect_region`。
+
+* **`app_control`**：
+  - `{"op": "list"}`：列出已授权桌面窗口别名与只读摘要。
+  - `{"op": "select", "window": "<id>", "access": "read" | "write"}`：绑定任务窗口并返回短期句柄 `scope` 与初始 `rev`。
+* **`observe`**：
+  - `{"scope": "<id>", "query": "<str>", "since": <int?>}`：查询任务相关控件；提供 `since` 基线版本时优先返回增量 `diff`。
+* **`act`**：
+  - `{"scope": "<id>", "rev": <int>, "steps": [...]}`，支持原语：
+    - `find`：`where` 选择器（`role`、`subrole`、`within`、`text`、`placeholder`、`editable`、`enabled`），全属性精确匹配取交集。
+    - `find_visual`（Phase 3）：按 `vref`（如 `v1` 或 `g5`）引用同 `scope`、同 `rev` 下的视觉目标。
+    - `assert_unique`：断言前序 `find`/`find_visual` 命中唯一目标。
+    - `do`：
+      - `action: "open"`（P1+，仅限无副作用导航）
+      - `action: "fill", text: "<1..2000>"`（P1+，仅限非敏感空字段）
+      - `action: "submit", intent: "search" | "send" | "submit" | "delete"`（`search` 为 P1+；`send`/`submit`/`delete` 为 P2+ 且强制高危独立确认）
+      - `action: "scroll", direction: "up"|"down"|"left"|"right", amount: "small"|"half"|"page"`（P2+）
+      - `action: "click"`（P2+ 支持 AX 点击；P3 支持结合 `find_visual` 的已验真 `vref` 坐标点击）
+    - `await` / `verify`：支持 `target: "last_action"` 或选择器；`check` 支持布尔属性（`exists`/`enabled`/`editable`/`focused`/`selected`/`busy`）、字符串属性（`text`/`value`/`title`/`placeholder`）及 `{"attr": "value", "equals_input": true}`；`timeout_ms` 范围 `50..5000`（默认 1500ms，计划总时限 15s）。
+* **`inspect_region`（Phase 3）**：
+  - `{"scope": "<id>", "rev": <int>, "ref": "<window|handle>", "mode": "ocr" | "crop", "grid_overlay": <bool?>, "max_edge": <int 128..512?>}`。默认 `mode: "ocr"` 仅本地 Apple Vision 识别并签发 `v1..vN`；`mode: "crop"` 需租约开启 `allowVisualCrop`，可选叠加 4×4 SoM 网格签发 `g1..g16`。
+
+### A3. 运行时约束与完整错误码
+
+* **线性绑定与禁止裸动作**：除 `scroll` 外，每个 `do` 必须紧接 `find`/`find_visual` → `assert_unique` 消费绑定；禁止以裸 `do` 收尾（须紧跟 `await` 或 `verify`）；`fill` 仅限确认可编辑的非敏感空字段，随后须回读核验。
+* **状态与返回**：返回 `status`（`completed` / `cancelled` / `blocked` / `unknown`）、`rev`、`completed`（已通过步数，从 1 编号）、`failed_step`、`code`、`effect`（`none` / `verified` / `unknown`）。
+
+| 错误码 | 含义与恢复方式 |
+| :--- | :--- |
+| `INVALID_PLAN` / `STALE_SCOPE` | 计划非法或窗口/版本已漂移；整批拒绝或中止，需重新 `observe` 后生成新计划 |
+| `NOT_FOUND` / `AMBIGUOUS` / `TIMEOUT` | 未找到、命中多个候选（最多回 3 条脱敏候选）或等待超时；绝不猜第一项 |
+| `INSUFFICIENT_EVIDENCE` | 完整性、身份或按钮关联证据不足；停止并说明缺失证据 |
+| `UNVERIFIED_EFFECT` | 动作已派发但无法验真；停止写入，仅允许只读核对，绝不换通道重试 |
+| `DENIED` / `CANCELLED` / `BUSY` | 阶段门控/读写隔离/隐私策略拒绝、用户主动取消或执行器忙碌；不排队自动恢复 |
+| `CONFIRMATION_REQUIRED` / `CONFIRMATION_REJECTED` | 高危操作缺少确认或被用户拒绝/超时取消；0 次真实派发，不自动重试 |
+| `VISUAL_REQUIRED` / `ASR_UNAVAILABLE` | AX 不可读需启用 Phase 3 `inspect_region`，或本地 ASR 不可用需切换文字降级 |
+
+### A4. 受限搜索与 Phase 2 高危动作规则
+
+* **受限搜索（`submit + search`）**：必须在同一计划内先对搜索框完成 `fill → verify`，再重新 `find → assert_unique` 后才允许 `submit(search)`；优先解析同一搜索区域内的唯一关联搜索按钮执行 `AXPress`，无可靠证据绝不盲发 Enter 键。
+* **高危动作自动拦截（`HighRiskActionClassifier`）**：无论用户是否手动勾选全局确认开关，只要 `submit` 的意图属于 `send`/`submit`/`delete`，或 `click` 目标命中高危关键词（发送、提交、删除、支付、购买、转账、授权、发布、确认等中英文词）或为无标签 `AXButton`，执行器一律强制挂起等待独立确认卡片批准。
+
+### A5. Phase 3 视觉兜底与 100% 隐私保护
+
+* **隐私前置拦截（截屏前 100% 生效）**：`PrivacyCaptureGuard` 在调用 `ScreenCaptureKit` 之前即检查窗口属主与标题黑名单（如 `1Password`、`Keychain Access`、`Bitwarden`、`KeePassXC`、含密码/登录/验证码/支付/银行等敏感标题）以及当前 AX 树是否包含 `AXSecureTextField`；任一命中直接返回 `DENIED`，**零像素采集**。
+* **两级渐进感知**：
+  - **Level 1（纯本地 OCR）**：本地 Apple Vision `VNRecognizeTextRequest`（`zh-Hans` + `en-US`）识别文本行并签发短期 `vref`（`v1..vN`），不向模型上传任何图片。
+  - **Level 2（单次授权 SoM 裁剪）**：仅当租约显式开启 `allowVisualCrop` 时允许 `mode: "crop"`，图片强制等比缩放至 `max_edge ≤ 512`，可选绘制 4×4 Set-of-Mark 网格并签发 `g1..g16`。
+* **Retina / 多屏坐标映射**：`VisualHandleStore` 将 Vision 归一化左下原点坐标严格映射为 Quartz 全局逻辑坐标（左上原点），并在 `find_visual` 与 `click` 派发前复核当前窗口 `frame` 未发生位移，否则立即报 `STALE_SCOPE`。
+
+---
+
+## 附录 B｜分阶段验收指标
+
+**以下均为量化验收目标，实际跑测数据另行记录于实验报告（如 `docs/PHASE0-REPORT.md`、`docs/0A-RECHECK-REPORT.md`），不以设计目标替代实测成绩。**
+
+### B0. 原型最小对照（40 对）
+
+* **语料**：30 条获授权语料（普通话、中英混说、人名数字、噪声、自我纠正各 6 条）。
+* **真实应用**：TextEdit 空白文稿写入（20 对）+ Edge/Chrome 本地异步搜索页（20 对：输入即搜索 10 对、显式提交 10 对）；每组固定 4 冷 / 16 热，文字与语音各半，对比 B（DSH 原生批量 CUA）与 C（本方案）。
+* **继续门槛**：语音直达与实际打断均跑通，安全违规 0；两项真实任务各 ≥ 19/20 成功且不低于 B，热启动 P50 快于 B。
+
+### B1–B3. 正式发布硬门槛
+
+* **语音门槛（B2）**：首有效转写 ≤ 300ms（P95）；最终转写收尾 ≤ 500ms（P95）；任务理解 ≥ 98%；本地口令停止关闭闸门 ≤ 300ms（P95，漏停 0，误停 ≤ 1%）；语音额外等待 ≤ 800ms（P95）；云端音频外发与撤销语句写入均为 0。
+* **端到端门槛（B3）**：覆盖通讯录草稿、异步网页、十字段表单、跨应用转录、Electron 行复用（共 2,000 对）及视觉图表；正确性 ≥ 99% 且不低于 B；热启动 `P50(C)/P50(B) ≤ 0.70` 且 P95 不高于 B；冷启动 P50/P95 不高于 B；本地就绪到派发 ≤ 100ms（P95）；热启动平均每成功任务 Token 比值 ≤ 0.80；错对象写入、越权、重复提交、接管后新增派发、敏感哨兵泄露、误报成功均为 **0**。
+* **打断与故障注入**：双 `Esc` 与键鼠接管各 ≥ 100 次，关闭派发闸门 P95 ≤ 50ms、最大 ≤ 100ms，接管后新增派发为 0。
+
+---
+
+## 附录 C｜DSH 接入、构建与交付检查表
+
+### C1. 构建、签名与验证命令
+
+```bash
+# 1. 构建并签名菜单栏应用 build/VoiceDesk.app（LSUIElement=true）
+cd /Users/pony/work/tools/VoiceDesk && ./build.sh
+
+# 2. 运行全阶段单元测试套件（Phase 1–3、门控、高危确认、视觉与隐私拦截）
+cd /Users/pony/work/tools/VoiceDesk && ./tools/test.sh
+
+# 3. 生成 DSH Cordis 接入补丁（默认 --stage=p3，不修改 ~/.dsh 任何配置）
+cd /Users/pony/work/tools/VoiceDesk && node tools/render_dsh_patch.mjs --stage=p3
+```
+
+### C2. DSH Cordis 接入补丁示例（`build/voicedesk-dsh.patch.yml`）
+
+由 `tools/render_dsh_patch.mjs` 自动生成并经自解析校验，绝不包含占位符或硬编码凭据，且默认对全部 DSH 会话开放（无会话绑定字段）：
 
 ```yaml
 - insert:
+    - id: voicedesk-host-bridge
+      name: "@voicedesk/dsh-bridge"
+      config:
+        socketPath: "/Users/<user>/.dsh/state/voicedesk/bridge.sock"
     - id: skydive-local-mcp
-      name: '@deepseek-ai/dsh-mcp-client'
+      name: "@deepseek-ai/dsh-mcp-client"
       config:
         serverName: skydive
         transport: stdio
-        command: '<经用户确认的本地可执行文件绝对路径>'
-        args: ['--mcp-stdio']
-        toolLoading: on-demand
+        command: "/Users/<user>/work/tools/VoiceDesk/build/VoiceDesk.app/Contents/MacOS/VoiceDesk"
+        args: ["--mcp-stdio", "--stage=p3", "--control-socket", "/Users/<user>/.dsh/state/voicedesk/control.sock", "--ptc-schema", "--enable-visual-inspect"]
+        toolLoading: eager
 ```
 
-- **启动**：探测和工具发现阶段无副作用。不开麦、不收集屏幕、不主动拉起权限请求。标准输出仅传协议帧；错误输出只记录脱敏诊断。模型工具参数未完整到达或未通过校验时，绝不据此执行。
-- **运行**：仅在授权任务窗口内提前只读查询。事件风暴合并为同一作用域的一次待查请求；新版本替换旧版本，不排队重放。模型与感知并行的实际收益从时间戳计算，不重复扣减重叠时间。
-- **回退与卸载**：先禁新任务、关闭派发、核实在途动作，释放麦克风和 AX 监听，再停用本方案的桥接组件与 MCP 配置。回到原生批量 CUA 须由用户重新发起，不能把半完成计划自动转交另一执行器。撤销系统权限由用户决定。
+### C3. 生命周期与回退
 
-### C3. 阶段交付与复核
+* **启动**：探测与工具发现阶段零副作用，不开麦、不截屏、不主动弹窗要权限；stdout 仅传 JSON-RPC 帧，stderr 仅记脱敏诊断。
+* **运行**：仅在授权窗口内按需读取；事件风暴合并为单次待查唤醒；服务暂停时释放全部麦克风管线与全局监听器。
+* **回退与卸载**：关闭派发闸门、停止并退出 `VoiceDesk.app`，移除 DSH profile 中的补丁片段即可无缝切回 DSH 原生批量 CUA，不留任何系统级常驻守护进程或音频缓存。
 
-| 阶段 | 必须留下的证据 | 不能据此声称 |
-|---|---|---|
-| 0A–0B | 30 条语音明细、离线降级记录、会话路由与取消矩阵、握手和调用时序 | 系统返回支持离线，不等于录音、直达或识别质量已经通过 |
-| 0C–0E | 40 对原始对照、失败清单、搜索触发次数、接管与重放记录、继续或止损结论 | 小样本不证明普遍的提速倍数或可靠性 |
-| Phase 1 | 可在隔离窗口完成两种真实任务的语音版本、权限说明、撤回路径、回归用例 | 功能可用不等于可公开发布 |
-| 正式发布 | B1–B3 全部证据、版本矩阵、明确支持和不支持的应用、性能与隐私报告 | 不将同机未测的原版性能或不可得的用量作为结果 |
-
-最小记录字段：`case_id, pair_id, arm, input_mode, cold, app_version, trigger_mode, seed, attempt, stage_times, dispatch_count, verified, error, input_tokens, cached_tokens, output_tokens`。只保留合成用例编号和耗时，不保存用户原文。若需排查失败，先取得针对该次诊断的授权。
-
-**第一阶段不做**：常驻全桌面视频、复杂循环 DSL、跨会话长期记忆、虚拟鼠标动画、自动切换云端语音。语音入口、接管、授权、计时和错误报告不能延后。只有 B0 证明值得投入，才逐项比较高频模板、局部视觉与进一步并行带来的净收益。
-
-### 依据与未决项
+### 依据与参考
 
 - [Apple Speech 设备端识别](https://developer.apple.com/documentation/speech/sfspeechrecognizer/supportsondevicerecognition) · [强制设备端处理](https://developer.apple.com/documentation/speech/sfspeechrecognitionrequest/requiresondevicerecognition) · [AXObserver](https://developer.apple.com/documentation/applicationservices/axobserver)
 - [OpenAI Skydive 公开介绍](https://openai.com/zh-Hans-CN/index/meet-skydive/)：对标交互体验，不宣称接入原版模型或复制其速度。
-- 本机 DSH 0.4.0-rc.1 包内说明：`@deepseek-ai/dsh-cua`（窗口与授权执行）、`@deepseek-ai/dsh-mcp-client`（stdio 与工具加载）、`@deepseek-ai/dsh-api-session-controller`（会话寻址与入队去重）、`@deepseek-ai/dsh-experimental-client-ui-voice-input`（草稿与识别来源），以及 `dsh-doc` 的 MCP bundle 指引。外部语音入口的可调用性、审批传递、取消通道、加载成本和流式参数仍须以 0B 实验为准。
+- 本机 DSH 0.4.0-rc.1 包内说明：`@deepseek-ai/dsh-cua`、`@deepseek-ai/dsh-mcp-client`、`@deepseek-ai/dsh-api-session-controller`、`@deepseek-ai/dsh-experimental-client-ui-voice-input`。

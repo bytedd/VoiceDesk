@@ -41,10 +41,13 @@ public enum AttributeCheck: Sendable, Equatable {
 
 public enum ActStep: Sendable, Equatable {
     case find(AXSelector)
+    case findVisual(vref: String)
     case assertUnique
     case doOpen
+    case doClick
     case doFill(text: String)
-    case doSubmitSearch
+    case doScroll(direction: ScrollDirection, amount: ScrollAmount)
+    case doSubmit(intent: SubmitIntent)
     case awaitCondition(target: CheckTarget, check: AttributeCheck, timeoutMs: Int)
     case verifyCondition(target: CheckTarget, check: AttributeCheck, timeoutMs: Int)
 }
@@ -67,7 +70,7 @@ public struct PlanValidationError: Error, Sendable, Equatable {
     }
 }
 
-/// Validates complete `act` plans before any step is dispatched (Appendix A2, A3, A4).
+/// Validates complete `act` plans before any step is dispatched (Appendix A2, A3, A4, v0.5).
 public enum PlanValidator {
     private static let boolAttributes: Set<String> = [
         "exists", "enabled", "editable", "focused", "selected", "busy"
@@ -124,10 +127,10 @@ public enum PlanValidator {
         }
 
         // Runtime structural & A3/A4 plan-acceptance invariants:
-        // 1. Cannot end with a bare `do` step.
+        // 1. Cannot end with an unverified bare `do` step (except scroll which still benefits from await/verify; v0.5 forbids bare `do` at end).
         if let last = parsedSteps.last {
             switch last {
-            case .doOpen, .doFill, .doSubmitSearch:
+            case .doOpen, .doClick, .doFill, .doScroll, .doSubmit:
                 return .failure(PlanValidationError(
                     stepIndex: parsedSteps.count,
                     reason: "plan cannot end with an unverified bare 'do' step"
@@ -137,16 +140,21 @@ public enum PlanValidator {
             }
         }
 
+        enum PendingFindTarget: Equatable {
+            case ax(AXSelector)
+            case visual(String)
+        }
+
         // Track sequential state across the plan:
-        var currentFoundSelector: AXSelector?
+        var currentFoundTarget: PendingFindTarget?
         var uniqueBindingAvailable = false
         var hasPriorAction = false
-        var lastActionSelector: AXSelector?
+        var lastActionAXSelector: AXSelector?
         var lastFillRecord: (selector: AXSelector, text: String, verified: Bool)?
         var pendingFillNeedsVerify = false
-        var pendingSubmitIndex: Int?
-        var pendingSubmitQuery: String?
-        var submitHasPostCheck = false
+        var pendingSearchSubmitIndex: Int?
+        var pendingSearchSubmitQuery: String?
+        var searchSubmitHasPostCheck = false
 
         for (idx, step) in parsedSteps.enumerated() {
             let stepNo = idx + 1
@@ -159,21 +167,39 @@ public enum PlanValidator {
                         reason: "fill must be verified before locating the next element"
                     ))
                 }
-                currentFoundSelector = selector
+                currentFoundTarget = .ax(selector)
+                uniqueBindingAvailable = false
+
+            case .findVisual(let vref):
+                if pendingFillNeedsVerify {
+                    return .failure(PlanValidationError(
+                        stepIndex: stepNo,
+                        reason: "fill must be verified before locating a visual target"
+                    ))
+                }
+                currentFoundTarget = .visual(vref)
                 uniqueBindingAvailable = false
 
             case .assertUnique:
-                guard currentFoundSelector != nil else {
+                guard currentFoundTarget != nil else {
                     return .failure(PlanValidationError(
                         stepIndex: stepNo,
-                        reason: "assert_unique must follow a find step"
+                        reason: "assert_unique must follow a find or find_visual step"
                     ))
                 }
-                // Enforce immediate adjacency `find -> assert_unique`
-                guard idx >= 1, case .find = parsedSteps[idx - 1] else {
+                guard idx >= 1 else {
                     return .failure(PlanValidationError(
                         stepIndex: stepNo,
-                        reason: "assert_unique must immediately follow find"
+                        reason: "assert_unique must immediately follow find or find_visual"
+                    ))
+                }
+                switch parsedSteps[idx - 1] {
+                case .find, .findVisual:
+                    break
+                default:
+                    return .failure(PlanValidationError(
+                        stepIndex: stepNo,
+                        reason: "assert_unique must immediately follow find or find_visual"
                     ))
                 }
                 uniqueBindingAvailable = true
@@ -186,7 +212,7 @@ public enum PlanValidator {
                     ))
                 }
                 guard uniqueBindingAvailable,
-                      let boundSelector = currentFoundSelector,
+                      case .ax(let boundSelector) = currentFoundTarget,
                       idx >= 2,
                       case .assertUnique = parsedSteps[idx - 1],
                       case .find = parsedSteps[idx - 2] else {
@@ -195,11 +221,43 @@ public enum PlanValidator {
                         reason: "do(open) must immediately follow find -> assert_unique"
                     ))
                 }
-                // Consume unique binding
                 uniqueBindingAvailable = false
-                currentFoundSelector = nil
+                currentFoundTarget = nil
                 hasPriorAction = true
-                lastActionSelector = boundSelector
+                lastActionAXSelector = boundSelector
+
+            case .doClick:
+                if pendingFillNeedsVerify {
+                    return .failure(PlanValidationError(
+                        stepIndex: stepNo,
+                        reason: "previous fill must be verified before do(click)"
+                    ))
+                }
+                guard uniqueBindingAvailable,
+                      let boundTarget = currentFoundTarget,
+                      idx >= 2,
+                      case .assertUnique = parsedSteps[idx - 1] else {
+                    return .failure(PlanValidationError(
+                        stepIndex: stepNo,
+                        reason: "do(click) must immediately follow find/find_visual -> assert_unique"
+                    ))
+                }
+                switch parsedSteps[idx - 2] {
+                case .find, .findVisual: break
+                default:
+                    return .failure(PlanValidationError(
+                        stepIndex: stepNo,
+                        reason: "do(click) must immediately follow find/find_visual -> assert_unique"
+                    ))
+                }
+                uniqueBindingAvailable = false
+                currentFoundTarget = nil
+                hasPriorAction = true
+                if case .ax(let sel) = boundTarget {
+                    lastActionAXSelector = sel
+                } else {
+                    lastActionAXSelector = nil
+                }
 
             case .doFill(let text):
                 if pendingFillNeedsVerify {
@@ -209,7 +267,7 @@ public enum PlanValidator {
                     ))
                 }
                 guard uniqueBindingAvailable,
-                      let boundSelector = currentFoundSelector,
+                      case .ax(let boundSelector) = currentFoundTarget,
                       idx >= 2,
                       case .assertUnique = parsedSteps[idx - 1],
                       case .find = parsedSteps[idx - 2] else {
@@ -219,13 +277,31 @@ public enum PlanValidator {
                     ))
                 }
                 uniqueBindingAvailable = false
-                currentFoundSelector = nil
+                currentFoundTarget = nil
                 hasPriorAction = true
-                lastActionSelector = boundSelector
+                lastActionAXSelector = boundSelector
                 lastFillRecord = (selector: boundSelector, text: text, verified: false)
                 pendingFillNeedsVerify = true
 
-            case .doSubmitSearch:
+            case .doScroll:
+                if pendingFillNeedsVerify {
+                    return .failure(PlanValidationError(
+                        stepIndex: stepNo,
+                        reason: "previous fill must be verified before do(scroll)"
+                    ))
+                }
+                // Container-level scroll does NOT require prior find -> assert_unique,
+                // though it may optionally consume a bound container if immediately preceded by find -> assert_unique.
+                if uniqueBindingAvailable {
+                    uniqueBindingAvailable = false
+                    if case .ax(let sel) = currentFoundTarget {
+                        lastActionAXSelector = sel
+                    }
+                    currentFoundTarget = nil
+                }
+                hasPriorAction = true
+
+            case .doSubmit(let intent):
                 if pendingFillNeedsVerify {
                     return .failure(PlanValidationError(
                         stepIndex: stepNo,
@@ -233,31 +309,49 @@ public enum PlanValidator {
                     ))
                 }
                 guard uniqueBindingAvailable,
-                      let boundSelector = currentFoundSelector,
+                      let boundTarget = currentFoundTarget,
                       idx >= 2,
-                      case .assertUnique = parsedSteps[idx - 1],
-                      case .find = parsedSteps[idx - 2] else {
+                      case .assertUnique = parsedSteps[idx - 1] else {
                     return .failure(PlanValidationError(
                         stepIndex: stepNo,
-                        reason: "do(submit) must immediately follow a fresh find -> assert_unique"
+                        reason: "do(submit) must immediately follow a fresh find/find_visual -> assert_unique"
                     ))
                 }
-                // A4 Plan Acceptance check: same search field must have been filled and verified earlier in this same plan!
-                guard let filled = lastFillRecord,
-                      filled.verified,
-                      filled.selector == boundSelector else {
+                switch parsedSteps[idx - 2] {
+                case .find, .findVisual: break
+                default:
                     return .failure(PlanValidationError(
                         stepIndex: stepNo,
-                        reason: "A4 violation: submit(search) requires prior fill -> verify on the exact same search selector within this plan"
+                        reason: "do(submit) must immediately follow a fresh find/find_visual -> assert_unique"
                     ))
+                }
+
+                if intent == .search {
+                    // A4 Plan Acceptance check for search: same AX search field must have been filled and verified earlier in this same plan!
+                    guard case .ax(let boundSelector) = boundTarget,
+                          let filled = lastFillRecord,
+                          filled.verified,
+                          filled.selector == boundSelector else {
+                        return .failure(PlanValidationError(
+                            stepIndex: stepNo,
+                            reason: "A4 violation: submit(search) requires prior fill -> verify on the exact same search selector within this plan"
+                        ))
+                    }
+                    lastActionAXSelector = boundSelector
+                    pendingSearchSubmitIndex = stepNo
+                    pendingSearchSubmitQuery = filled.text
+                    searchSubmitHasPostCheck = false
+                } else {
+                    // Phase 2 high-risk intents (`send`, `form_submit`, `delete`, `confirm`) target a button/control directly.
+                    if case .ax(let boundSelector) = boundTarget {
+                        lastActionAXSelector = boundSelector
+                    } else {
+                        lastActionAXSelector = nil
+                    }
                 }
                 uniqueBindingAvailable = false
-                currentFoundSelector = nil
+                currentFoundTarget = nil
                 hasPriorAction = true
-                lastActionSelector = boundSelector
-                pendingSubmitIndex = stepNo
-                pendingSubmitQuery = filled.text
-                submitHasPostCheck = false
 
             case .awaitCondition(let target, let check, _),
                  .verifyCondition(let target, let check, _):
@@ -281,7 +375,7 @@ public enum PlanValidator {
                     let matchesFillTarget: Bool
                     switch target {
                     case .lastAction:
-                        matchesFillTarget = (lastActionSelector == lastFillRecord?.selector)
+                        matchesFillTarget = (lastActionAXSelector == lastFillRecord?.selector)
                     case .selector(let sel):
                         matchesFillTarget = (sel == lastFillRecord?.selector)
                     }
@@ -297,13 +391,12 @@ public enum PlanValidator {
                     }
                     pendingFillNeedsVerify = false
                 } else if isVerify, pendingFillNeedsVerify, let rec = lastFillRecord {
-                    // Also allow explicit `verify` of `attr="value", eq=<same filled string>` on the filled target
                     if case .stringAttr(let attrName, let eqText) = check,
                        attrName == "value",
                        eqText == rec.text {
                         let matchesFillTarget: Bool
                         switch target {
-                        case .lastAction: matchesFillTarget = (lastActionSelector == rec.selector)
+                        case .lastAction: matchesFillTarget = (lastActionAXSelector == rec.selector)
                         case .selector(let sel): matchesFillTarget = (sel == rec.selector)
                         }
                         if matchesFillTarget {
@@ -314,9 +407,9 @@ public enum PlanValidator {
                 }
 
                 // A4: After `submit(search)`, there must be a condition verifying results correlated with this round's query.
-                if pendingSubmitIndex != nil, let query = pendingSubmitQuery {
+                if pendingSearchSubmitIndex != nil, let query = pendingSearchSubmitQuery {
                     if checkCorrelatesWithQuery(target: target, check: check, query: query) {
-                        submitHasPostCheck = true
+                        searchSubmitHasPostCheck = true
                     }
                 }
             }
@@ -329,7 +422,7 @@ public enum PlanValidator {
             ))
         }
 
-        if let submitStep = pendingSubmitIndex, !submitHasPostCheck {
+        if let submitStep = pendingSearchSubmitIndex, !searchSubmitHasPostCheck {
             return .failure(PlanValidationError(
                 stepIndex: submitStep,
                 reason: "A4 violation: submit(search) must be followed by a result await/verify condition correlated with the submitted query"
@@ -369,6 +462,16 @@ public enum PlanValidator {
             case .failure(let err): return .failure(err)
             }
 
+        case "find_visual":
+            let allowed: Set<String> = ["op", "vref"]
+            for k in obj.keys where !allowed.contains(k) {
+                return .failure(PlanValidationError(stepIndex: stepNo, reason: "unexpected key '\(k)' in find_visual"))
+            }
+            guard let vref = obj["vref"]?.stringValue, !vref.isEmpty, vref.count <= 64 else {
+                return .failure(PlanValidationError(stepIndex: stepNo, reason: "find_visual requires non-empty string 'vref' (1..64 chars)"))
+            }
+            return .success(.findVisual(vref: vref))
+
         case "assert_unique":
             if obj.count != 1 {
                 return .failure(PlanValidationError(stepIndex: stepNo, reason: "assert_unique takes no extra fields"))
@@ -387,6 +490,13 @@ public enum PlanValidator {
                 }
                 return .success(.doOpen)
 
+            case "click":
+                let allowed: Set<String> = ["op", "action"]
+                for k in obj.keys where !allowed.contains(k) {
+                    return .failure(PlanValidationError(stepIndex: stepNo, reason: "unexpected key '\(k)' in do(click)"))
+                }
+                return .success(.doClick)
+
             case "fill":
                 let allowed: Set<String> = ["op", "action", "text"]
                 for k in obj.keys where !allowed.contains(k) {
@@ -397,15 +507,36 @@ public enum PlanValidator {
                 }
                 return .success(.doFill(text: text))
 
+            case "scroll":
+                let allowed: Set<String> = ["op", "action", "direction", "amount"]
+                for k in obj.keys where !allowed.contains(k) {
+                    return .failure(PlanValidationError(stepIndex: stepNo, reason: "unexpected key '\(k)' in do(scroll)"))
+                }
+                guard let dirStr = obj["direction"]?.stringValue,
+                      let dir = ScrollDirection(rawValue: dirStr) else {
+                    return .failure(PlanValidationError(stepIndex: stepNo, reason: "do(scroll) requires direction in up|down|left|right"))
+                }
+                let amount: ScrollAmount
+                if let rawAmt = obj["amount"] {
+                    guard let amtStr = rawAmt.stringValue, let parsed = ScrollAmount(rawValue: amtStr) else {
+                        return .failure(PlanValidationError(stepIndex: stepNo, reason: "do(scroll) amount must be small|half|page"))
+                    }
+                    amount = parsed
+                } else {
+                    amount = .half
+                }
+                return .success(.doScroll(direction: dir, amount: amount))
+
             case "submit":
                 let allowed: Set<String> = ["op", "action", "intent"]
                 for k in obj.keys where !allowed.contains(k) {
                     return .failure(PlanValidationError(stepIndex: stepNo, reason: "unexpected key '\(k)' in do(submit)"))
                 }
-                guard obj["intent"]?.stringValue == "search" else {
-                    return .failure(PlanValidationError(stepIndex: stepNo, reason: "do(submit) only accepts intent='search'"))
+                guard let intentStr = obj["intent"]?.stringValue,
+                      let intent = SubmitIntent(rawValue: intentStr) else {
+                    return .failure(PlanValidationError(stepIndex: stepNo, reason: "do(submit) requires intent in search|send|form_submit|delete|confirm"))
                 }
-                return .success(.doSubmitSearch)
+                return .success(.doSubmit(intent: intent))
 
             default:
                 return .failure(PlanValidationError(stepIndex: stepNo, reason: "unsupported do action '\(action)'"))
