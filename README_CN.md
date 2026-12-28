@@ -4,6 +4,14 @@
 
 ### 面向 DeepSeek Harness (DSH) 的语音优先 macOS 桌面智能体与 MCP 运行时
 
+**开口即达 · 步步可验 · 隐私不出本机**
+
+[![GitHub Stars](https://img.shields.io/github/stars/bytedd/VoiceDesk?style=for-the-badge&logo=github&color=f5c518)](https://github.com/bytedd/VoiceDesk/stargazers)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
+[![macOS](https://img.shields.io/badge/macOS-15%2B-black?style=for-the-badge&logo=apple)](https://www.apple.com/macos/)
+[![Swift](https://img.shields.io/badge/Swift-6.2-orange?style=for-the-badge&logo=swift&logoColor=white)](https://www.swift.org/)
+[![MCP](https://img.shields.io/badge/MCP-Native_Server-7B61FF?style=for-the-badge)](https://modelcontextprotocol.io/)
+
 `macOS 15+` · `Swift 6.2` · `DeepSeek Harness (DSH)` · `Skydive Lite V2.2` · `100% 本地离线 ASR` · `MCP`
 
 [English](./README.md) | **简体中文**
@@ -13,6 +21,8 @@
 <img src="./assets/hero-banner.jpg" alt="VoiceDesk Skydive Lite for DeepSeek Harness (DSH)" width="100%" />
 
 </div>
+
+> 🎙️ **动口不动手，安全不设限。** 按住 `⌥ Space` 说出指令，100% 本地离线语音识别 + 原生辅助功能精准操控——**不盲点像素、不劫持剪贴板、不上传云端语音**，更有 **< 1ms 双击 `Esc` 带外熔断** 随时接管。
 
 **VoiceDesk**（项目代号 **Skydive Lite**）是一款面向 **DeepSeek Harness (DSH)** 打造的开源 macOS 语音桌面智能体与原生 **MCP（Model Context Protocol）** 执行引擎。
 
@@ -132,12 +142,15 @@ VoiceDesk/
 - [MVP 实现报告（`docs/MVP-IMPLEMENTATION-REPORT.md`）](./docs/MVP-IMPLEMENTATION-REPORT.md)
 - [Phase 0 验证报告（`docs/PHASE0-REPORT.md`）](./docs/PHASE0-REPORT.md)
 
-## 开源共建与 GitHub 搜索优化建议
+## 开源共建与社区
 
-欢迎提交 Issue、PR 或分享你的 **DeepSeek Harness (DSH)** + **Skydive** 桌面工作流！
+欢迎提交 Issue、PR，或分享你的 **DeepSeek Harness (DSH)** + **Skydive** 桌面自动化工作流！
 
-> **给仓库维护者的 GitHub SEO 建议**：在 GitHub 仓库的 **About → Topics** 中添加以下标签，可显著提升搜索曝光：
-> `deepseek`, `deepseek-harness`, `dsh`, `skydive`, `skydive-lite`, `voicedesk`, `macos-agent`, `mcp`, `mcp-server`, `offline-asr`, `swift`, `accessibility`
+⭐ **觉得好用？** 欢迎给仓库点一颗 [Star](https://github.com/bytedd/VoiceDesk)，让更多 Mac 重度用户和 DSH 开发者发现这款隐私优先、纯本地离线的语音桌面助手。
+
+<div align="center">
+  <sub>Swift 6.2 · 100% 本地离线 ASR · 原生 Accessibility (AX) · 原生 MCP Server · Powered by DeepSeek Harness</sub>
+</div>
 
 ## 开源协议
 

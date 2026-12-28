@@ -4,6 +4,14 @@
 
 ### Voice-First macOS Desktop Agent & MCP Runtime for DeepSeek Harness (DSH)
 
+**Speak Naturally. Execute Verifiably. Stay 100% On-Device.**
+
+[![GitHub Stars](https://img.shields.io/github/stars/bytedd/VoiceDesk?style=for-the-badge&logo=github&color=f5c518)](https://github.com/bytedd/VoiceDesk/stargazers)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
+[![macOS](https://img.shields.io/badge/macOS-15%2B-black?style=for-the-badge&logo=apple)](https://www.apple.com/macos/)
+[![Swift](https://img.shields.io/badge/Swift-6.2-orange?style=for-the-badge&logo=swift&logoColor=white)](https://www.swift.org/)
+[![MCP](https://img.shields.io/badge/MCP-Native_Server-7B61FF?style=for-the-badge)](https://modelcontextprotocol.io/)
+
 `macOS 15+` · `Swift 6.2` · `DeepSeek Harness (DSH)` · `Skydive Lite V2.2` · `100% On-Device ASR` · `MCP`
 
 **English** | [简体中文](./README_CN.md)
@@ -13,6 +21,8 @@
 <img src="./assets/hero-banner.jpg" alt="VoiceDesk Skydive Lite for DeepSeek Harness (DSH)" width="100%" />
 
 </div>
+
+> 🎙️ **Speak. Verified. Done.** Hold `⌥ Space` to command your Mac with 100% offline voice recognition — **no blind pixel clicks, no clipboard hijacking, no cloud audio uploads**, and a **< 1ms kill switch** that puts you back in control instantly.
 
 **VoiceDesk** (codename **Skydive Lite**) is an open-source, voice-first macOS desktop automation runtime and native **MCP (Model Context Protocol)** server built for **DeepSeek Harness (DSH)**.
 
@@ -134,10 +144,13 @@ VoiceDesk/
 
 ## Contributing & Community
 
-Issues, pull requests, and discussions are welcome! If you're building with **DeepSeek Harness (DSH)**, **Skydive**, or local macOS **MCP** agents, feel free to star the repo and share your workflow.
+Issues, pull requests, and discussions are welcome! If you're building with **DeepSeek Harness (DSH)**, **Skydive**, or local macOS **MCP** agents, we'd love to hear about your workflow.
 
-> **Recommended GitHub Repository Topics** (add in GitHub **About → Topics** for maximum search discoverability):
-> `deepseek`, `deepseek-harness`, `dsh`, `skydive`, `skydive-lite`, `voicedesk`, `macos-agent`, `mcp`, `mcp-server`, `offline-asr`, `swift`, `accessibility`
+⭐ **Enjoying VoiceDesk?** Give the repo a [star](https://github.com/bytedd/VoiceDesk) — it helps more Mac power users and DSH builders discover privacy-first, voice-driven desktop automation.
+
+<div align="center">
+  <sub>Built with Swift 6.2 · 100% On-Device ASR · Native Accessibility (AX) · Native MCP Server · Powered by DeepSeek Harness</sub>
+</div>
 
 ## License
 
