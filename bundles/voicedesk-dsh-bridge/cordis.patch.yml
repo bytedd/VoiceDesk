@@ -1,0 +1,12 @@
+- insert:
+    - id: voicedesk-host-bridge
+      name: '@voicedesk/dsh-bridge'
+      config: {}
+    - id: skydive-local-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: skydive
+        transport: stdio
+        command: '<REPLACE_WITH_SIGNED_VOICEDESK_APP_BINARY_ABSOLUTE_PATH>'
+        args: ['--mcp-stdio']
+        toolLoading: on-demand

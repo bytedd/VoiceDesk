@@ -1,0 +1,222 @@
+{
+  "timestamp": "2026-12-28T15:27:41.648Z",
+  "dsh_version": "0.4.0-rc.1",
+  "voicedesk_binary": "/Users/pony/work/tools/VoiceDesk/build/VoiceDesk.app/Contents/MacOS/VoiceDesk",
+  "desktop_entry_audit": {
+    "default_external_http_port": false,
+    "deeplink_scheme": "dsh://open (window focus only; does not accept prompt or sessionId)",
+    "builtin_voice_input_bundle": "defaultProvider=auto ([deepseek-asr, sensevoice-local]); inserts into draft composer only",
+    "direct_voice_delivery_without_host_plugin": false,
+    "supported_bridge_mechanism": "Cordis Host plugin (@voicedesk/dsh-bridge) injecting ctx.sessionController + tools/pre-execute over 0600 Unix domain socket"
+  },
+  "mcp_handshake_and_lifecycle": {
+    "probe_ok": true,
+    "probe_server_info": {
+      "name": "skydive-lite-voicedesk",
+      "version": "0.4.0-phase0"
+    },
+    "probe_listed_tools": [
+      "app_control",
+      "observe",
+      "act"
+    ],
+    "probe_inspect_region_withheld": true,
+    "probe_close_confirmed": true,
+    "probe_cold_start_ms": 462.78,
+    "runtime_state": "connected",
+    "runtime_startup_ms": 20.56,
+    "separate_probe_and_runtime_spawns_verified": true,
+    "registered_public_names": [
+      "mcp__skydive__app_control",
+      "mcp__skydive__observe",
+      "mcp__skydive__act"
+    ],
+    "parameter_streaming_behavior": "DSH ToolBatchInput parses complete JSON block.arguments via JSON.parse() before tools/call; partial streaming args never invoke MCP tools"
+  },
+  "schema_fidelity": {
+    "verbatim_v04_in_native_vs_ptc": {
+      "mcp__skydive__app_control": {
+        "native_wire_preserved_has_defs_or_constraints": true,
+        "dsh_ptc_subset_accepted": false,
+        "dsh_ptc_violations_count": 1,
+        "dsh_ptc_sample_violations": [
+          "schema cannot declare both type and oneOf"
+        ],
+        "ptc_rendered_ts_type": "unknown"
+      },
+      "mcp__skydive__observe": {
+        "native_wire_preserved_has_defs_or_constraints": true,
+        "dsh_ptc_subset_accepted": false,
+        "dsh_ptc_violations_count": 5,
+        "dsh_ptc_sample_violations": [
+          "schema.properties.since.minimum is not a supported keyword (subset: type/oneOf/properties/required/additionalProperties/items/enum/const + annotations)",
+          "schema.properties.scope.minLength is not a supported keyword (subset: type/oneOf/properties/required/additionalProperties/items/enum/const + annotations)",
+          "schema.properties.scope.maxLength is not a supported keyword (subset: type/oneOf/properties/required/additionalProperties/items/enum/const + annotations)",
+          "schema.properties.query.minLength is not a supported keyword (subset: type/oneOf/properties/required/additionalProperties/items/enum/const + annotations)",
+          "schema.properties.query.maxLength is not a supported keyword (subset: type/oneOf/properties/required/additionalProperties/items/enum/const + annotations)"
+        ],
+        "ptc_rendered_ts_type": "unknown"
+      },
+      "mcp__skydive__act": {
+        "native_wire_preserved_has_defs_or_constraints": true,
+        "dsh_ptc_subset_accepted": false,
+        "dsh_ptc_violations_count": 28,
+        "dsh_ptc_sample_violations": [
+          "schema.$defs is not a supported keyword (subset: type/oneOf/properties/required/additionalProperties/items/enum/const + annotations)",
+          "schema.properties.steps.maxItems is not a supported keyword (subset: type/oneOf/properties/required/additionalProperties/items/enum/const + annotations)",
+          "schema.properties.steps.minItems is not a supported keyword (subset: type/oneOf/properties/required/additionalProperties/items/enum/const + annotations)",
+          "schema.properties.steps.items.oneOf[0].properties.where.$ref is not a supported keyword (subset: type/oneOf/properties/required/additionalProperties/items/enum/const + annotations)",
+          "schema.properties.steps.items.oneOf[0].properties.op.const requires type or oneOf"
+        ],
+        "ptc_rendered_ts_type": "unknown"
+      }
+    },
+    "ptc_compatible_projection": {
+      "mcp__skydive_ptc__app_control": {
+        "dsh_ptc_subset_accepted": true,
+        "violations": [],
+        "ptc_rendered_ts_preview": "{\n  /** op='select' 时必填（1..64 字符窗口别名）；op='list' 时禁止传入 */\n  window?: string;\n  op: \"list\" | \"select\";\n}",
+        "degraded_to_unknown": false
+      },
+      "mcp__skydive_ptc__observe": {
+        "dsh_ptc_subset_accepted": true,
+        "violations": [],
+        "ptc_rendered_ts_preview": "{\n  /** 1..100 chars query */\n  query: string;\n  /** baseline rev >= 1 */\n  since?: number;\n  /** 1..64 chars scope handle */\n  scope: string;\n}",
+        "degraded_to_unknown": false
+      },
+      "mcp__skydive_ptc__act": {
+        "dsh_ptc_subset_accepted": true,
+        "violations": [],
+        "ptc_rendered_ts_preview": "{\n  /** 1..64 chars scope handle */\n  scope: string;\n  /** 1..24 linear steps */\n  steps: ({\n    where: {\n      placeholder?: string;\n      enabled?: boolean;\n      within?: string;\n      editable?: boolean;\n      /** ^AX[A-Za-z][A-Za-z0-9_",
+        "degraded_to_unknown": false
+      }
+    }
+  },
+  "on_demand_tool_loading": {
+    "global_tools_before_load": [
+      "mcp__skydive_od__load_tools"
+    ],
+    "loader_output": "Loaded: mcp__skydive_od__app_control, mcp__skydive_od__observe, mcp__skydive_od__act.",
+    "local_load_exec_ms": 0.71,
+    "extra_model_turns_required_on_cold_session": 1,
+    "agent_a_visible_tools_after_load": [
+      "mcp__skydive_od__load_tools",
+      "mcp__skydive_od__app_control",
+      "mcp__skydive_od__observe",
+      "mcp__skydive_od__act"
+    ],
+    "agent_b_visible_tools_after_load": [
+      "mcp__skydive_od__load_tools"
+    ],
+    "per_agent_isolation_verified": true
+  },
+  "session_routing_and_isolation": {
+    "same_id_retry_deduplication": {
+      "first_accept": {
+        "ok": true,
+        "accepted": true,
+        "sessionId": "session-alpha",
+        "requestId": "req-001"
+      },
+      "second_retry_accept": {
+        "ok": true,
+        "accepted": true,
+        "sessionId": "session-alpha",
+        "requestId": "req-001"
+      },
+      "alpha_transcript_count_after_2_sends": 1,
+      "beta_transcript_count": 0
+    },
+    "busy_session_enqueue_not_execution": {
+      "prompt_reply": {
+        "ok": true,
+        "accepted": true,
+        "sessionId": "session-alpha",
+        "requestId": "req-002"
+      },
+      "transcript_count": 1,
+      "queued_inbox_count": 1,
+      "queued_item_executed": false
+    },
+    "cross_session_mcp_pre_execute_fence": {
+      "bound_to_alpha_caller_alpha_allowed": true,
+      "bound_to_alpha_caller_beta_denied": true,
+      "beta_denial_code": "DENIED",
+      "beta_denial_message": "Error: skydive tool denied: session \"session-beta\" does not hold the active VoiceDesk task binding",
+      "after_switch_to_beta_caller_alpha_denied": true,
+      "after_switch_to_beta_caller_beta_allowed": true
+    }
+  },
+  "cancellation_matrix": {
+    "select_sim_scope": {
+      "rev": 1,
+      "scope": "w_sim_1"
+    },
+    "unleased_write_blocked": {
+      "is_error": true,
+      "report": {
+        "code": "CANCELLED",
+        "completed": 0,
+        "detail": "Cancelled before step 1",
+        "effect": "none",
+        "failed_step": 1,
+        "rev": 1,
+        "status": "cancelled"
+      }
+    },
+    "late_plan_after_waiting_cancel": {
+      "gate_close_latency_ms": 0.005,
+      "is_error": true,
+      "report": {
+        "code": "CANCELLED",
+        "completed": 0,
+        "detail": "Cancelled before step 1",
+        "effect": "none",
+        "failed_step": 1,
+        "rev": 1,
+        "status": "cancelled"
+      }
+    },
+    "mid_await_out_of_band_local_stop": {
+      "gate_close_latency_ms": 0.00225,
+      "mcp_wakeup_and_return_ms": 0.64,
+      "is_error": true,
+      "report": {
+        "code": "CANCELLED",
+        "completed": 4,
+        "detail": "Interrupted during await at step 5",
+        "effect": "verified",
+        "failed_step": 5,
+        "last_dispatched_step": 3,
+        "rev": 2,
+        "status": "cancelled"
+      }
+    },
+    "mid_await_dsh_abort_signal": {
+      "dsh_abort_settle_ms": 0.66,
+      "is_error": true,
+      "error_info": {
+        "name": "AbortError",
+        "code": "ABORTED"
+      }
+    },
+    "disconnect_to_stop": {
+      "gate_after_socket_drop": {
+        "generation": 4,
+        "isDispatchOpen": false,
+        "lastCloseLatencyMs": 0.001167,
+        "lastStopReason": "control_channel_disconnected"
+      },
+      "post_drop_write_blocked": true,
+      "post_drop_report": {
+        "code": "CANCELLED",
+        "completed": 0,
+        "detail": "Cancelled before step 1",
+        "effect": "none",
+        "failed_step": 1,
+        "rev": 1,
+        "status": "cancelled"
+      }
+    }
+  }
+}

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleDisplayName</key>
+    <string>VoiceDesk</string>
+    <key>CFBundleExecutable</key>
+    <string>VoiceDesk</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.voicedesk.skydive-lite</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>VoiceDesk</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>VoiceDesk 仅在您明确按住说话的任务期采集音频用于本机离线语音识别，不落盘保存录音、不自动上传云端。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>VoiceDesk 强制使用 Apple 设备端本地语音识别（zh-CN），仅将最终确认文本投递至您绑定的 DSH 会话。</string>
+</dict>
+</plist>
