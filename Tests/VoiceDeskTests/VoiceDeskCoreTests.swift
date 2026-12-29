@@ -4,15 +4,43 @@ import Testing
 
 @Suite("Skydive Lite v0.4 Contract & Gate Tests")
 struct VoiceDeskCoreTests {
-    @Test("Tools list registers only Phase 1 non-visual tools by default")
+    @Test("Permission guidance covers every permission and opens the exact privacy pane")
+    func permissionGuidance() {
+        #expect(PermissionGuidance.firstMissing(
+            microphoneAuthorized: false,
+            speechRecognitionAuthorized: false,
+            accessibilityAuthorized: false
+        ) == .microphone)
+        #expect(PermissionGuidance.firstMissing(
+            microphoneAuthorized: true,
+            speechRecognitionAuthorized: false,
+            accessibilityAuthorized: false
+        ) == .speechRecognition)
+        #expect(PermissionGuidance.firstMissing(
+            microphoneAuthorized: true,
+            speechRecognitionAuthorized: true,
+            accessibilityAuthorized: false
+        ) == .accessibility)
+        #expect(PermissionGuidance.firstMissing(
+            microphoneAuthorized: true,
+            speechRecognitionAuthorized: true,
+            accessibilityAuthorized: true
+        ) == nil)
+
+        #expect(SystemPermission.microphone.settingsURL.absoluteString.hasSuffix("Privacy_Microphone"))
+        #expect(SystemPermission.speechRecognition.settingsURL.absoluteString.hasSuffix("Privacy_Speech"))
+        #expect(SystemPermission.accessibility.settingsURL.absoluteString.hasSuffix("Privacy_Accessibility"))
+    }
+
+    @Test("Tools list registers Phase 1 non-visual tools including annotate by default")
     func toolsListWithholdsInspectRegion() throws {
         let tools = try ProtocolSchema.toolsList(includeVisualInspect: false, ptcCompatible: false)
         let names = tools.compactMap { $0.objectValue?["name"]?.stringValue }
-        #expect(names == ["app_control", "observe", "act"])
+        #expect(names == ["app_control", "observe", "act", "annotate"])
 
         let allTools = try ProtocolSchema.toolsList(includeVisualInspect: true, ptcCompatible: false)
         let allNames = allTools.compactMap { $0.objectValue?["name"]?.stringValue }
-        #expect(allNames == ["app_control", "observe", "act", "inspect_region"])
+        #expect(allNames == ["app_control", "observe", "act", "annotate", "inspect_region"])
     }
 
     @Test("All three Appendix A2 canonical examples pass validation")
@@ -203,5 +231,77 @@ struct VoiceDeskCoreTests {
         let corrected = SpeechEngine.resolveSelfCorrection("搜索张三，不对，搜索张珊")
         #expect(corrected == "搜索张珊")
         #expect(!corrected.contains("张三"))
+    }
+
+    @Test("DSH model-state decoding preserves providers, current route and default route")
+    func modelStateDecoding() throws {
+        let value = try JSONValue.parse(#"""
+        {
+          "ok": true,
+          "sessionId": "s-current",
+          "current": {"provider":"deepseek-account","model":"k3.1-mini"},
+          "default": {"provider":"deepseek-account","model":"k3.1-pro","reasoningEffort":"high"},
+          "groups": [{
+            "id":"deepseek-account",
+            "name":"DeepSeek Account",
+            "models":[
+              {"id":"k3.1-pro","name":"K3.1 Pro"},
+              {"id":"k3.1-mini","name":"K3.1 Mini"}
+            ]
+          }],
+          "failures": []
+        }
+        """#)
+        let state = try HostBridgeClient.decodeModelState(try #require(value.objectValue))
+
+        #expect(state.sessionId == "s-current")
+        #expect(state.current == BridgeModelSelection(provider: "deepseek-account", model: "k3.1-mini"))
+        #expect(state.defaultSelection == BridgeModelSelection(
+            provider: "deepseek-account",
+            model: "k3.1-pro",
+            reasoningEffort: "high"
+        ))
+        #expect(state.providers.count == 1)
+        #expect(state.providers[0].models.map(\.id) == ["deepseek-account/k3.1-pro", "deepseek-account/k3.1-mini"])
+    }
+
+    @Test("DSH model-selection decoding retains default reasoning effort")
+    func modelSelectionResultDecoding() throws {
+        let value = try JSONValue.parse(#"""
+        {
+          "ok": true,
+          "sessionId": "s-current",
+          "selected": {"provider":"deepseek-account","model":"k3.1-pro","reasoningEffort":"high"},
+          "default": {"provider":"deepseek-account","model":"k3.1-pro","reasoningEffort":"high"}
+        }
+        """#)
+        let result = try HostBridgeClient.decodeModelSelectionResult(try #require(value.objectValue))
+
+        #expect(result.selected == result.defaultSelection)
+        #expect(result.selected.reasoningEffort == "high")
+    }
+
+    @Test("Session state decoding distinguishes running, queued and input-required sessions")
+    func sessionStateDecoding() throws {
+        let busyValue = try JSONValue.parse(#"""
+        {
+          "ok": true, "sessionId": "s1", "cursor": 42,
+          "active": true, "running": true, "queueCount": 1, "pendingInput": ["question"]
+        }
+        """#)
+        let busy = try HostBridgeClient.decodeSessionState(try #require(busyValue.objectValue))
+        #expect(busy.isBusy)
+        #expect(busy.needsInput)
+        #expect(busy.cursor == 42)
+
+        let idleValue = try JSONValue.parse(#"""
+        {
+          "ok": true, "sessionId": "s1", "cursor": 50,
+          "active": true, "running": false, "queueCount": 0, "pendingInput": []
+        }
+        """#)
+        let idle = try HostBridgeClient.decodeSessionState(try #require(idleValue.objectValue))
+        #expect(!idle.isBusy)
+        #expect(!idle.needsInput)
     }
 }

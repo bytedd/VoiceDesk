@@ -21,4 +21,4 @@ if [[ -d "$CLT_FRAMEWORKS" ]] && [[ ! -d "/Applications/Xcode.app" ]]; then
   )
 fi
 
-swift test --disable-sandbox --package-path "$ROOT_DIR" "${EXTRA_FLAGS[@]}"
+swift test --disable-sandbox --package-path "$ROOT_DIR" "${EXTRA_FLAGS[@]}" "$@"

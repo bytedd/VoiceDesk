@@ -45,7 +45,7 @@
 
 ### 控制中心风格菜单栏面板
 
-纯 `.accessory` 菜单栏常驻助手（无 Dock 图标、无常驻主窗口），提供一键服务开关、三列实时权限磁贴、2×2 快捷键键帽切换、离线引擎分段选择以及 **MCP / DSH** 实时连通状态灯。
+纯 `.accessory` 菜单栏常驻助手（无 Dock 图标、无常驻主窗口），提供一键服务开关、三列实时权限磁贴、2×2 快捷键键帽切换与自定义快捷键录制、离线引擎分段选择以及 **MCP / DSH** 实时连通状态灯。
 
 <div align="center">
   <img src="./assets/menubar-popover.jpg" alt="VoiceDesk 菜单栏控制中心面板" width="78%" />
@@ -62,6 +62,7 @@
 ### 1. 纯本地离线语音 + 顶部居中胶囊 HUD
 - **双离线引擎**：内置 macOS 原生离线 **Apple Speech (`zh-CN`)** 与 **sherpa-onnx** 本地引擎；权限或离线模型未就绪时自动降级为手动文字输入框，绝不回退云端 ASR。
 - **7 态非抢焦胶囊 HUD**：安全悬浮于菜单栏 / 刘海下方，不抢当前应用焦点（`listening` → `thinking` → `executing` → `awaitingConfirmation` → `completed` / `interrupted` / `fallbackInput`）。
+- **实时连续语音（默认偏好）**：点一次「开始实时语音」或点按快捷键即可一直说，停顿自动断句发送；对方处理时直接插话立即打断当前生成并接入新指令；「停 / 别动」、Esc 随时急停或暂停。高危桌面操作仍需点按独立确认卡。关闭该开关可恢复传统按住说话。
 - **语音自纠与口令急停**：本地规则引擎支持句中自我纠正，以及「停」「别动」等即时中断口令。
 
 ### 2. DeepSeek Harness (DSH) 深度协同
@@ -89,7 +90,7 @@ cd VoiceDesk
 ./build.sh
 ```
 
-`./build.sh` 会以 Swift 6.2 编译并打包 `build/VoiceDesk.app`，同时完成本地签名，保证 macOS 权限授权在重新构建后保持稳定。
+`./build.sh` 会以 Swift 6.2 编译并打包 `build/VoiceDesk.app`，同时完成本地签名：优先使用 `VOICEDESK_SIGNING_IDENTITY` 指定的身份，其次 `Apple Development`，再其次钥匙串中其他有效证书（如本机 `WeSnap Dev`），最后才退回 ad-hoc。使用固定证书签名时，指定要求绑定证书而非二进制哈希，因此**只需对 `build/VoiceDesk.app` 授权一次，后续重新编译调试可继续复用麦克风、语音识别与辅助功能权限**。调试请启动 `build/VoiceDesk.app`，不要直接运行 `.build/debug/VoiceDesk`；若修改了 MCP `--mcp-stdio` 服务端逻辑，在 DSH **Plugins** 中重载 `skydive-local-mcp` 即可让新子进程继承同一证书授权。
 
 ### 2. 运行自动化测试
 

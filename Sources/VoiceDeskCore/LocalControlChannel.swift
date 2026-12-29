@@ -55,6 +55,7 @@ public struct ControlReply: Sendable, Codable {
     public let closeLatencyMs: Double?
     public let pendingConfirmation: SideEffectConfirmationRequest?
     public let overlayState: ExecutionOverlayState?
+    public let annotationState: ScreenAnnotationState?
 
     public init(
         ok: Bool,
@@ -62,7 +63,8 @@ public struct ControlReply: Sendable, Codable {
         gate: GateSnapshot,
         closeLatencyMs: Double?,
         pendingConfirmation: SideEffectConfirmationRequest? = nil,
-        overlayState: ExecutionOverlayState? = nil
+        overlayState: ExecutionOverlayState? = nil,
+        annotationState: ScreenAnnotationState? = nil
     ) {
         self.ok = ok
         self.error = error
@@ -70,6 +72,7 @@ public struct ControlReply: Sendable, Codable {
         self.closeLatencyMs = closeLatencyMs
         self.pendingConfirmation = pendingConfirmation
         self.overlayState = overlayState
+        self.annotationState = annotationState
     }
 }
 
@@ -206,7 +209,8 @@ public final class LocalControlServer: Sendable {
             gate: gate.snapshot(),
             closeLatencyMs: nil,
             pendingConfirmation: confirmationLedger.pendingRequest(),
-            overlayState: overlayTracker.snapshot()
+            overlayState: overlayTracker.snapshot(),
+            annotationState: overlayTracker.annotationSnapshot()
         )
         guard var framed = try? JSONEncoder().encode(reply) else { return }
         framed.append(0x0A)
@@ -356,7 +360,8 @@ public final class LocalControlServer: Sendable {
                 gate: gate.snapshot(),
                 closeLatencyMs: nil,
                 pendingConfirmation: confirmationLedger.pendingRequest(),
-                overlayState: overlayTracker.snapshot()
+                overlayState: overlayTracker.snapshot(),
+                annotationState: overlayTracker.annotationSnapshot()
             ), false)
 
         case "subscribe":
@@ -366,14 +371,28 @@ public final class LocalControlServer: Sendable {
                 gate: gate.snapshot(),
                 closeLatencyMs: nil,
                 pendingConfirmation: confirmationLedger.pendingRequest(),
-                overlayState: overlayTracker.snapshot()
+                overlayState: overlayTracker.snapshot(),
+                annotationState: overlayTracker.annotationSnapshot()
             ), true)
+
+        case "clear_annotation":
+            overlayTracker.updateAnnotation(nil)
+            return (ControlReply(
+                ok: true,
+                error: nil,
+                gate: gate.snapshot(),
+                closeLatencyMs: nil,
+                pendingConfirmation: confirmationLedger.pendingRequest(),
+                overlayState: overlayTracker.snapshot(),
+                annotationState: nil
+            ), false)
 
         case "cancel", "pause_ptt":
             let reason = cmd.reason ?? (cmd.op == "pause_ptt" ? .pushToTalkInterrupt : .userStopButton)
             let currentPhase = overlayTracker.snapshot().phase
             let wasActive = (currentPhase == .executing || currentPhase == .awaitingConfirmation)
             confirmationLedger.invalidateAll()
+            overlayTracker.updateAnnotation(nil)
             if cmd.op == "cancel" || wasActive {
                 overlayTracker.update(ExecutionOverlayState(
                     phase: .interrupted,
@@ -387,7 +406,8 @@ public final class LocalControlServer: Sendable {
                 error: nil,
                 gate: gate.snapshot(),
                 closeLatencyMs: Double(res.closeLatencyNs) / 1_000_000.0,
-                overlayState: overlayTracker.snapshot()
+                overlayState: overlayTracker.snapshot(),
+                annotationState: nil
             ), false)
 
         case "grant_lease":

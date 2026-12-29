@@ -2,9 +2,10 @@
  * @voicedesk/dsh-bridge — Host plugin for VoiceDesk ↔ DSH integration.
  *
  * 1. Exposes an owner-only (0600) Unix domain socket (default `$DSH_HOME/state/voicedesk/bridge.sock`)
- *    so the signed VoiceDesk Swift app can list sessions, submit finalized transcripts to a target
- *    or auto-resolved active `sessionId` with `requestId` deduplication via `ctx.sessionController.prompt()`,
- *    and cancel a running turn via `ctx.sessionController.cancel()` without faking keystrokes or clipboard.
+ *    so the signed VoiceDesk Swift app can list sessions, dynamically follow the latest active session,
+ *    submit finalized transcripts via `ctx.sessionController.prompt()` with `requestId` deduplication,
+ *    cancel a running turn via `ctx.sessionController.cancel()`, and subscribe to real-time streaming
+ *    assistant replies (`subscribe_events`) for live capsule subtitles and local TTS voice responses.
  * 2. Registers a `tools/pre-execute` waterfall listener (`ctx.on('tools/pre-execute', ...)`) that:
  *    - By default (`allowAllSessions: true`), allows any DSH session to invoke `mcp__skydive__*` tools
  *      (relying on VoiceDesk's window lease, whitelist, and cancellation gate), while enforcing a
@@ -18,10 +19,22 @@ import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 
 export const name = 'voicedesk-dsh-bridge'
-export const inject = ['sessionController', 'tools']
+export const inject = ['sessionController', 'modelController', 'llm', 'tools']
 
 const DEFAULT_TTL_MS = 120000
 const MAX_TTL_MS = 600000
+const MAX_STORED_REPLY_CHARS = 8000
+
+function extractTextFromBlocks(blocks) {
+  if (!Array.isArray(blocks)) return ''
+  const parts = []
+  for (const block of blocks) {
+    if (block && block.type === 'text' && typeof block.text === 'string' && block.text) {
+      parts.push(block.text)
+    }
+  }
+  return parts.join('\n').trim()
+}
 
 export function apply(ctx, config = {}) {
   const allowAllSessions = config.allowAllSessions !== false
@@ -34,14 +47,57 @@ export function apply(ctx, config = {}) {
   let bindingExpiresAt = null
   let activeTaskId = null
   let lastActiveSessionId = null
+  let lastActiveTouchedAt = 0
   let activeWriterSessionId = null
   let activeWriterCount = 0
+  let replySeqCounter = 0
+  const assistantReplies = new Map()
+  const eventSubscribers = new Set()
+  const extraDisposers = []
   const MAX_BUFFER_BYTES = 1024 * 1024
+
+  const touchActiveSession = (sessionId) => {
+    if (typeof sessionId === 'string' && sessionId) {
+      lastActiveSessionId = sessionId
+      lastActiveTouchedAt = Date.now()
+    }
+  }
 
   const clearBinding = () => {
     authorizedSessionId = null
     bindingExpiresAt = null
     activeTaskId = null
+  }
+
+  const broadcastEvent = (payload) => {
+    if (eventSubscribers.size === 0) return
+    const line = `${JSON.stringify({ ok: true, ...payload })}\n`
+    for (const sub of eventSubscribers) {
+      try {
+        if (!sub.destroyed && !sub.writableEnded) {
+          sub.write(line)
+        } else {
+          eventSubscribers.delete(sub)
+        }
+      } catch {
+        eventSubscribers.delete(sub)
+      }
+    }
+  }
+
+  const trimReplyText = (text) => {
+    if (text.length <= MAX_STORED_REPLY_CHARS) return text
+    return text.slice(text.length - MAX_STORED_REPLY_CHARS)
+  }
+
+  const registerOptionalListener = (eventName, handler) => {
+    try {
+      const disp = ctx.on(eventName, handler, { global: true })
+      if (typeof disp === 'function') extraDisposers.push(disp)
+      else if (disp && typeof disp.dispose === 'function') extraDisposers.push(() => disp.dispose())
+    } catch {
+      // Optional event hooks may not exist in minimal unit-test mocks.
+    }
   }
 
   // Enforce either global-session single-writer protection (default) or strict single-session binding.
@@ -68,7 +124,7 @@ export function apply(ctx, config = {}) {
         }
       }
 
-      lastActiveSessionId = callerSessionId
+      touchActiveSession(callerSessionId)
 
       // Single-writer lock across concurrent DSH sessions for desktop action execution (refcounted for reentrancy).
       if (exec.name === 'mcp__skydive__act') {
@@ -94,9 +150,143 @@ export function apply(ctx, config = {}) {
     return next()
   })
 
+  // Subscribe to DSH live assistant token stream for real-time subtitles & local TTS voice reply.
+  registerOptionalListener('agent/assistant-stream', (payload) => {
+    const agent = payload?.agent
+    const frame = payload?.frame
+    const sid = agent?.session?.id
+    if (typeof sid !== 'string' || !sid || !frame || typeof frame !== 'object') return
+    if (agent?.session?.header?.origin === 'subagent') return
+
+    touchActiveSession(sid)
+    const now = Date.now()
+
+    if (frame.type === 'start') {
+      const prev = assistantReplies.get(sid)
+      if (prev && prev.streaming && prev.text) {
+        prev.streaming = false
+        prev.updatedAt = now
+        broadcastEvent({
+          type: 'assistant_done',
+          sessionId: sid,
+          seq: prev.seq,
+          text: prev.text,
+          streaming: false,
+          updatedAt: now,
+        })
+      }
+      const next = {
+        seq: ++replySeqCounter,
+        attemptId: frame.attemptId ?? null,
+        text: '',
+        streaming: true,
+        updatedAt: now,
+      }
+      assistantReplies.set(sid, next)
+      return
+    }
+
+    if (frame.type === 'chunk') {
+      const chunk = frame.chunk
+      if (!chunk || chunk.type !== 'text-delta' || typeof chunk.text !== 'string' || chunk.text.length === 0) {
+        return
+      }
+      let current = assistantReplies.get(sid)
+      if (!current || !current.streaming || (frame.attemptId && current.attemptId && current.attemptId !== frame.attemptId)) {
+        current = {
+          seq: ++replySeqCounter,
+          attemptId: frame.attemptId ?? null,
+          text: '',
+          streaming: true,
+          updatedAt: now,
+        }
+        assistantReplies.set(sid, current)
+      }
+      current.text = trimReplyText(current.text + chunk.text)
+      current.streaming = true
+      current.updatedAt = now
+      broadcastEvent({
+        type: 'assistant_delta',
+        sessionId: sid,
+        seq: current.seq,
+        delta: chunk.text,
+        text: current.text,
+        streaming: true,
+        updatedAt: now,
+      })
+      return
+    }
+
+    if (frame.type === 'end') {
+      const current = assistantReplies.get(sid)
+      if (current && current.streaming) {
+        current.streaming = false
+        current.updatedAt = now
+        if (current.text) {
+          broadcastEvent({
+            type: 'assistant_done',
+            sessionId: sid,
+            seq: current.seq,
+            text: current.text,
+            streaming: false,
+            updatedAt: now,
+          })
+        }
+      }
+    }
+  })
+
+  // Track user/assistant committed events so non-streamed messages and session switches in DSH UI stay in sync.
+  registerOptionalListener('session/event', (session, event) => {
+    const sid = session?.id
+    if (typeof sid !== 'string' || !sid || !event || typeof event !== 'object') return
+    if (session?.header?.origin === 'subagent') return
+
+    if (event.type === 'user/message') {
+      touchActiveSession(sid)
+      broadcastEvent({
+        type: 'session_switched',
+        sessionId: sid,
+        updatedAt: Date.now(),
+      })
+      return
+    }
+
+    if (event.type === 'assistant/message') {
+      touchActiveSession(sid)
+      const committedText = trimReplyText(extractTextFromBlocks(event.data?.message?.content))
+      if (!committedText) return
+      const now = Date.now()
+      const current = assistantReplies.get(sid)
+      if (current && (current.text === committedText || committedText.endsWith(current.text)) && !current.streaming) {
+        return
+      }
+      const seq = current && current.streaming ? current.seq : ++replySeqCounter
+      const finalized = {
+        seq,
+        attemptId: null,
+        text: committedText,
+        streaming: false,
+        updatedAt: now,
+      }
+      assistantReplies.set(sid, finalized)
+      broadcastEvent({
+        type: 'assistant_done',
+        sessionId: sid,
+        seq: finalized.seq,
+        text: finalized.text,
+        streaming: false,
+        updatedAt: now,
+      })
+    }
+  })
+
   const disposeListener = () => {
     if (typeof disposePreExecute === 'function') disposePreExecute()
     else if (disposePreExecute && typeof disposePreExecute.dispose === 'function') disposePreExecute.dispose()
+    for (const fn of extraDisposers.splice(0).reverse()) {
+      try { fn() } catch {}
+    }
   }
 
   if (!socketPath) {
@@ -111,15 +301,94 @@ export function apply(ctx, config = {}) {
   async function resolveAutoSessionId(signal) {
     const res = await ctx.sessionController.list({}, signal)
     const items = res?.items ?? []
-    // Prefer an actively running session first, then the most recently used session, then the first available.
+    // 1. Prefer an actively running session first.
     const running = items.find(i => Boolean(i.running))
     if (running?.sessionId) return running.sessionId
+
+    // 2. When sessions carry real `updatedAt` timestamps (DSH sorts newest-first, or user switched session in UI),
+    //    pick whichever was active more recently between the list's newest session and `lastActiveSessionId`.
+    let newestItem = null
+    for (const item of items) {
+      if (item?.sessionId && typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt)) {
+        if (!newestItem || item.updatedAt > newestItem.updatedAt) newestItem = item
+      }
+    }
+    if (newestItem) {
+      if (lastActiveSessionId
+        && items.some(i => i.sessionId === lastActiveSessionId)
+        && lastActiveTouchedAt >= newestItem.updatedAt) {
+        return lastActiveSessionId
+      }
+      return newestItem.sessionId
+    }
+
+    // 3. Fallback when items do not expose `updatedAt`: last active session, then first available, then auto-create.
     if (lastActiveSessionId && items.some(i => i.sessionId === lastActiveSessionId)) {
       return lastActiveSessionId
     }
     if (items.length > 0 && items[0]?.sessionId) return items[0].sessionId
     const created = await ctx.sessionController.create({})
     return created.sessionId
+  }
+
+  async function resolveModelSessionId(req, signal) {
+    const requested = typeof req.sessionId === 'string' ? req.sessionId.trim() : ''
+    if (requested && requested !== '*' && requested !== 'auto') return requested
+    if (!allowAllSessions) {
+      const err = new Error('sessionId is required when allowAllSessions is false')
+      err.code = 'INVALID_ARGS'
+      throw err
+    }
+    return resolveAutoSessionId(signal)
+  }
+
+  async function readModelState(sessionId, signal) {
+    const [catalog, projection] = await Promise.all([
+      ctx.modelController.catalog(),
+      ctx.sessionController.projections({ sessionId }, signal),
+    ])
+    const recorded = projection?.values?.modelSelection?.next
+    return {
+      sessionId,
+      current: { ...(recorded ?? catalog.default) },
+      default: { ...catalog.default },
+      groups: catalog.groups,
+      failures: catalog.failures,
+    }
+  }
+
+  async function applyModelSelection(sessionId, selection, catalog) {
+    const group = catalog.groups.find(candidate => candidate.id === selection.provider)
+    const listed = group?.models.some(candidate => candidate.id === selection.model)
+    if (!group || !listed) {
+      const err = new Error(`model "${selection.provider}/${selection.model}" is unavailable`)
+      err.code = 'MODEL_UNAVAILABLE'
+      throw err
+    }
+    const selected = {
+      provider: selection.provider,
+      model: selection.model,
+      ...(typeof selection.reasoningEffort === 'string' && selection.reasoningEffort
+        ? { reasoningEffort: selection.reasoningEffort }
+        : {}),
+    }
+    await ctx.llm.resolveCallConfig(selected)
+    const resolved = await ctx.sessionController.resolveAgent(sessionId)
+    if ('error' in resolved) throw resolved.error
+    // Session-only selection: unlike sessionController.selectModel, do not rewrite the deployment default.
+    resolved.agent.model.select(selected)
+    return selected
+  }
+
+  function serializeAssistantReply(sessionId) {
+    const entry = assistantReplies.get(sessionId)
+    if (!entry || !entry.text) return null
+    return {
+      seq: entry.seq,
+      text: entry.text,
+      streaming: Boolean(entry.streaming),
+      updatedAt: entry.updatedAt,
+    }
   }
 
   async function handleCommand(line, conn, activeControllers) {
@@ -143,13 +412,22 @@ export function apply(ctx, config = {}) {
         return
       }
       switch (req.op) {
+        case 'subscribe_events': {
+          eventSubscribers.add(conn)
+          reply({
+            ok: true,
+            type: 'ready',
+            lastActiveSessionId,
+          })
+          break
+        }
         case 'create_session': {
           const createReq = (typeof req.cwd === 'string' && req.cwd) ? { cwd: req.cwd } : {}
           const res = await ctx.sessionController.create(createReq)
           if (typeof req.title === 'string' && req.title.trim()) {
             try { await ctx.sessionController.rename({ sessionId: res.sessionId, title: req.title.trim() }) } catch {}
           }
-          lastActiveSessionId = res.sessionId
+          touchActiveSession(res.sessionId)
           reply({ ok: true, sessionId: res.sessionId, agentPreset: res.agentPreset ?? null })
           break
         }
@@ -163,6 +441,7 @@ export function apply(ctx, config = {}) {
               running: Boolean(i.running),
               blank: Boolean(i.blank),
               cwd: i.cwd ?? null,
+              updatedAt: typeof i.updatedAt === 'number' ? i.updatedAt : null,
             })),
           })
           break
@@ -181,6 +460,51 @@ export function apply(ctx, config = {}) {
           })
           break
         }
+        case 'get_model_state': {
+          const targetSessionId = await resolveModelSessionId(req, ac.signal)
+          reply({ ok: true, ...await readModelState(targetSessionId, ac.signal) })
+          break
+        }
+        case 'get_session_state': {
+          const targetSessionId = await resolveModelSessionId(req, ac.signal)
+          const state = await ctx.sessionController.state({ sessionId: targetSessionId }, ac.signal)
+          reply({
+            ok: true,
+            sessionId: targetSessionId,
+            cursor: state.cursor ?? 0,
+            active: Boolean(state.active),
+            running: Boolean(state.running),
+            queueCount: Array.isArray(state.queue) ? state.queue.length : 0,
+            pendingInput: Array.isArray(state.pendingInput) ? state.pendingInput : [],
+            assistantReply: serializeAssistantReply(targetSessionId),
+          })
+          break
+        }
+        case 'select_model': {
+          if (typeof req.provider !== 'string' || !req.provider.trim()
+            || typeof req.model !== 'string' || !req.model.trim()
+            || (req.reasoningEffort !== undefined
+              && (typeof req.reasoningEffort !== 'string' || !req.reasoningEffort.trim()))) {
+            reply({ ok: false, code: 'INVALID_ARGS', message: 'provider, model and optional reasoningEffort must be non-empty strings' })
+            return
+          }
+          const targetSessionId = await resolveModelSessionId(req, ac.signal)
+          const catalog = await ctx.modelController.catalog()
+          const selected = await applyModelSelection(targetSessionId, {
+            provider: req.provider.trim(),
+            model: req.model.trim(),
+            ...(req.reasoningEffort === undefined ? {} : { reasoningEffort: req.reasoningEffort.trim() }),
+          }, catalog)
+          reply({ ok: true, sessionId: targetSessionId, selected, default: { ...catalog.default } })
+          break
+        }
+        case 'restore_default_model': {
+          const targetSessionId = await resolveModelSessionId(req, ac.signal)
+          const catalog = await ctx.modelController.catalog()
+          const selected = await applyModelSelection(targetSessionId, catalog.default, catalog)
+          reply({ ok: true, sessionId: targetSessionId, selected, default: { ...catalog.default } })
+          break
+        }
         case 'bind_and_prompt': {
           if (typeof req.requestId !== 'string' || !req.requestId
             || typeof req.text !== 'string' || !req.text.trim()) {
@@ -197,11 +521,12 @@ export function apply(ctx, config = {}) {
           }
           const prevAuthorized = authorizedSessionId
           const prevLastActive = lastActiveSessionId
+          const prevLastTouchedAt = lastActiveTouchedAt
           const prevTaskId = activeTaskId
           const prevExpiresAt = bindingExpiresAt
           const nextExpiresAt = Date.now() + (Number.isFinite(req.ttlMs) && req.ttlMs >= 1000 ? Math.min(req.ttlMs, MAX_TTL_MS) : DEFAULT_TTL_MS)
           authorizedSessionId = targetSessionId
-          lastActiveSessionId = targetSessionId
+          touchActiveSession(targetSessionId)
           activeTaskId = typeof req.taskId === 'string' ? req.taskId : null
           bindingExpiresAt = nextExpiresAt
           // Live DSH SessionPromptRequest uses `mode` ('queue' | 'steer'); accept legacy `delivery` as hint.
@@ -219,6 +544,7 @@ export function apply(ctx, config = {}) {
             // Roll back binding state if prompt submission failed.
             authorizedSessionId = prevAuthorized
             lastActiveSessionId = prevLastActive
+            lastActiveTouchedAt = prevLastTouchedAt
             activeTaskId = prevTaskId
             bindingExpiresAt = prevExpiresAt
             throw promptErr
@@ -230,7 +556,15 @@ export function apply(ctx, config = {}) {
           clearBinding()
           // Do NOT force-clear activeWriterSessionId here; let the in-flight tools/pre-execute finally block release it safely.
           const requestedSid = typeof req.sessionId === 'string' ? req.sessionId.trim() : ''
+          const finalizeStreamingReplyOnCancel = (sid) => {
+            const cur = assistantReplies.get(sid)
+            if (cur && cur.streaming) {
+              cur.streaming = false
+              cur.updatedAt = Date.now()
+            }
+          }
           if (requestedSid && requestedSid !== '*' && requestedSid !== 'auto') {
+            finalizeStreamingReplyOnCancel(requestedSid)
             const res = await ctx.sessionController.cancel({ sessionId: requestedSid })
             reply({ ok: true, accepted: res.accepted })
           } else {
@@ -239,6 +573,7 @@ export function apply(ctx, config = {}) {
             const targets = runningIds.length > 0 ? runningIds : (lastActiveSessionId ? [lastActiveSessionId] : [])
             let anyAccepted = false
             for (const sid of targets) {
+              finalizeStreamingReplyOnCancel(sid)
               try {
                 const res = await ctx.sessionController.cancel({ sessionId: sid })
                 if (res?.accepted) anyAccepted = true
@@ -267,6 +602,7 @@ export function apply(ctx, config = {}) {
     conn.on('error', () => {})
     conn.on('close', () => {
       sockets.delete(conn)
+      eventSubscribers.delete(conn)
       for (const ac of activeControllers) {
         try { ac.abort() } catch {}
       }
@@ -319,6 +655,7 @@ export function apply(ctx, config = {}) {
     if (disposed) return
     disposed = true
     disposeListener()
+    eventSubscribers.clear()
     for (const conn of sockets) {
       try { conn.destroy() } catch {}
     }

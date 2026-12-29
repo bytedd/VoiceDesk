@@ -1,6 +1,6 @@
 {
   "name": "@voicedesk/dsh-bridge",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Local owner-authenticated session & MCP lease bridge between VoiceDesk.app and DeepSeek Harness",

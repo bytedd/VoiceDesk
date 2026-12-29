@@ -79,7 +79,7 @@ struct MCPServerTests {
         return ToolReply(isError: isError, payload: payload, text: text)
     }
 
-    @Test("initialize、ping、tools/list 默认与 PTC 模式均只暴露 3 个工具且根 schema 为 object")
+    @Test("initialize、ping、tools/list 默认与 PTC 模式均暴露 4 个基础工具（含 annotate）且根 schema 为 object")
     func initializePingAndToolsListModes() throws {
         for ptc in [false, true] {
             let gate = CancellationGate()
@@ -116,7 +116,7 @@ struct MCPServerTests {
             let toolsFrame = try sendRequest(server: server, id: 3, method: "tools/list")
             let tools = try #require(toolsFrame.objectValue?["result"]?.objectValue?["tools"]?.arrayValue)
             let names = tools.compactMap { $0.objectValue?["name"]?.stringValue }
-            #expect(names == ["app_control", "observe", "act"])
+            #expect(names == ["app_control", "observe", "act", "annotate"])
             #expect(!names.contains("inspect_region"))
             for tool in tools {
                 #expect(tool.objectValue?["inputSchema"]?.objectValue?["type"]?.stringValue == "object")
@@ -127,7 +127,7 @@ struct MCPServerTests {
     @Test("PTC Schema 子集合法性纯函数检查（type/oneOf 互斥、const 必有 type、关键字白名单）")
     func ptcSchemaSubsetPureCheck() throws {
         let tools = try ProtocolSchema.toolsList(includeVisualInspect: false, ptcCompatible: true)
-        #expect(tools.count == 3)
+        #expect(tools.count == 4)
 
         let allowedKeywords: Set<String> = [
             "type", "oneOf", "properties", "required", "additionalProperties",

@@ -588,6 +588,10 @@ public enum PlanValidator {
         }
     }
 
+    public static func parseStandaloneSelector(_ raw: JSONValue) -> Result<AXSelector, PlanValidationError> {
+        parseSelector(raw, stepNo: 1)
+    }
+
     private static func parseSelector(_ raw: JSONValue, stepNo: Int) -> Result<AXSelector, PlanValidationError> {
         guard let obj = raw.objectValue else {
             return .failure(PlanValidationError(stepIndex: stepNo, reason: "selector must be an object"))

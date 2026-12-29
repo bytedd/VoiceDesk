@@ -1,0 +1,46 @@
+{
+  "version": {
+    "short": "0.6.0",
+    "build": "7"
+  },
+  "signing": {
+    "identity": "WeSnap Dev",
+    "hardenedRuntime": false,
+    "designatedRequirement": "identifier \"com.voicedesk.skydive-lite\" and certificate root = H\"1725b0d4f0bc22fbc4d328f5c3045c09e2136ad8\"",
+    "note": "Removed --options runtime because hardened runtime without audio-input entitlement suppressed microphone TCC prompts. Fixed certificate keeps the designated requirement stable across rebuilds."
+  },
+  "tccPersistenceAfterRebuild": {
+    "method": "User granted permissions once; rebuilt and re-signed repeatedly so CDHash changed; killed and relaunched GUI; read live accessibility labels.",
+    "observedCDHashes": [
+      "239750c6883acd48d1cab607069479591aa5ce4c",
+      "702bdb913161f8ffb72029524831b0a6a6bbb6c3",
+      "a634e135f3962170d7a94b352378270e019e2526"
+    ],
+    "finalAccessibilityLabels": {
+      "microphone": "已授权",
+      "speechRecognition": "已就绪",
+      "accessibility": "已授权"
+    },
+    "rePrompted": false,
+    "mcpAppControlReadOnlyResult": {
+      "ax_trusted": true,
+      "leaseActive": true
+    }
+  },
+  "liveDSHBargeInAndIdempotency": {
+    "isolatedSessionId": "session-1511f781-e85c-446e-aa38-3754cd8fd36b",
+    "scenario": "Started a long essay generation without tools, cancelled the running turn via explicit sessionId, immediately submitted a barge-in prompt with queue mode, then retried with the identical requestId.",
+    "finalAssistantText": "插话成功",
+    "bargeInRoundTripMs": 4254,
+    "returnedToIdleAutomatically": true,
+    "duplicateRequestIdAdvancedCursor": false,
+    "otherRunningSessionUnaffected": true
+  },
+  "automatedTests": {
+    "swiftTestsPassed": 41,
+    "bridgeSocketTestGroupsPassed": 14
+  },
+  "notVerified": [
+    "Real acoustic multi-utterance speech into a live microphone in the user's room was intentionally not triggered by the agent, to avoid capturing ambient conversation or sending unintended prompts into the active session."
+  ]
+}

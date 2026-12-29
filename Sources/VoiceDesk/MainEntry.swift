@@ -251,9 +251,7 @@ enum VoiceDeskMain {
         }
 
         // Default GUI app launch
-        await MainActor.run {
-            VoiceDeskGUIApp.main()
-        }
+        VoiceDeskGUIApp.main()
     }
 
     /// Finds an AX window element matching a CoreGraphics window number via frame/PID matching (pure AX + CGWindowInfo).

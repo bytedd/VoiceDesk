@@ -259,9 +259,9 @@ struct CompleteSpecTests {
         let p1Tools = try ProtocolSchema.toolsList(stage: .p1, ptcCompatible: true)
         let p2Tools = try ProtocolSchema.toolsList(stage: .p2, ptcCompatible: true)
         let p3Tools = try ProtocolSchema.toolsList(stage: .p3, ptcCompatible: true)
-        #expect(p1Tools.compactMap { $0.objectValue?["name"]?.stringValue } == ["app_control", "observe", "act"])
-        #expect(p2Tools.compactMap { $0.objectValue?["name"]?.stringValue } == ["app_control", "observe", "act"])
-        #expect(p3Tools.compactMap { $0.objectValue?["name"]?.stringValue } == ["app_control", "observe", "act", "inspect_region"])
+        #expect(p1Tools.compactMap { $0.objectValue?["name"]?.stringValue } == ["app_control", "observe", "act", "annotate"])
+        #expect(p2Tools.compactMap { $0.objectValue?["name"]?.stringValue } == ["app_control", "observe", "act", "annotate"])
+        #expect(p3Tools.compactMap { $0.objectValue?["name"]?.stringValue } == ["app_control", "observe", "act", "annotate", "inspect_region"])
 
         let gate = CancellationGate()
         let store = ScopeStore()

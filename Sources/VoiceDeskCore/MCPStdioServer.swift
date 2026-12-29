@@ -264,6 +264,10 @@ public final class MCPStdioServer: Sendable {
             let toolResult = handleInspectRegion(args: args)
             sendResult(id: reqId, result: toolResult, sendLine: sendLine)
 
+        case "annotate":
+            let toolResult = handleAnnotate(args: args)
+            sendResult(id: reqId, result: toolResult, sendLine: sendLine)
+
         default:
             sendToolResponse(
                 id: reqId,
@@ -524,6 +528,295 @@ public final class MCPStdioServer: Sendable {
             "code": .string(ExecutionErrorCode.staleScope.rawValue),
             "message": .string("Unknown or expired scope handle")
         ]))
+    }
+
+    private func handleAnnotate(args: JSONValue) -> JSONValue {
+        guard let obj = args.objectValue, let op = obj["op"]?.stringValue else {
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                "message": .string("annotate requires object with op='show' or op='clear'")
+            ]))
+        }
+
+        switch op {
+        case "clear":
+            if obj.count != 1 {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                    "message": .string("annotate(clear) accepts no extra properties")
+                ]))
+            }
+            overlayTracker.updateAnnotation(nil)
+            return makeMCPToolJSON(isError: false, value: .object([
+                "status": .string("cleared")
+            ]))
+
+        case "show":
+            let allowedKeys: Set<String> = [
+                "op", "scope", "rev", "ref", "vref", "where", "label", "style", "color", "duration_ms"
+            ]
+            for k in obj.keys where !allowedKeys.contains(k) {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                    "message": .string("unexpected property '\(k)' in annotate(show)")
+                ]))
+            }
+            guard let scope = obj["scope"]?.stringValue, !scope.isEmpty, scope.count <= 64 else {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                    "message": .string("annotate(show) requires scope (1..64 chars)")
+                ]))
+            }
+
+            let style: AnnotationStyle
+            if let rawStyle = obj["style"] {
+                guard let s = rawStyle.stringValue, let parsed = AnnotationStyle(rawValue: s) else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                        "message": .string("annotate style must be 'arrow', 'ring', or 'box'")
+                    ]))
+                }
+                style = parsed
+            } else {
+                style = .arrow
+            }
+
+            let color: AnnotationColor
+            if let rawColor = obj["color"] {
+                guard let c = rawColor.stringValue, let parsed = AnnotationColor(rawValue: c) else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                        "message": .string("annotate color must be 'accent', 'amber', or 'green'")
+                    ]))
+                }
+                color = parsed
+            } else {
+                color = .accent
+            }
+
+            let durationMs: Int
+            if let rawDur = obj["duration_ms"] {
+                guard let d = rawDur.intValue, d >= 1000, d <= 30_000 else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                        "message": .string("annotate duration_ms must be an integer in 1000..30000")
+                    ]))
+                }
+                durationMs = d
+            } else {
+                durationMs = 6000
+            }
+
+            var label: String?
+            if let rawLabel = obj["label"] {
+                guard let l = rawLabel.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !l.isEmpty, l.count <= 120 else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                        "message": .string("annotate label must be 1..120 non-empty chars")
+                    ]))
+                }
+                label = l
+            }
+
+            let targetKeysCount = (obj["ref"] != nil ? 1 : 0) + (obj["vref"] != nil ? 1 : 0) + (obj["where"] != nil ? 1 : 0)
+            guard targetKeysCount == 1 else {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                    "message": .string("annotate(show) requires exactly one target among 'ref', 'vref', or 'where'")
+                ]))
+            }
+
+            guard let rec = scopeStore.record(scopeId: scope) else {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.staleScope.rawValue),
+                    "message": .string("Unknown or expired scope handle")
+                ]))
+            }
+            if let rawRev = obj["rev"] {
+                guard let expectedRev = rawRev.intValue, expectedRev >= 1 else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                        "message": .string("annotate rev must be an integer >= 1")
+                    ]))
+                }
+                guard rec.rev == expectedRev else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.staleScope.rawValue),
+                        "message": .string("Snapshot rev mismatch: expected \(rec.rev), got \(expectedRev)")
+                    ]))
+                }
+            }
+
+            if case .failure(let code) = gate.authorizeRead(windowId: rec.windowId) {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(code.rawValue),
+                    "message": .string("Window for scope is not authorized by active lease")
+                ]))
+            }
+
+            let backendToUse: ExecutionBackend = customBackend ?? liveBackend
+            let resolvedRect: CGRect
+
+            if let rawRef = obj["ref"] {
+                guard let ref = rawRef.stringValue, !ref.isEmpty, ref.count <= 64 else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                        "message": .string("annotate ref must be 1..64 chars")
+                    ]))
+                }
+                if ref == "window" {
+                    guard let winRect = backendToUse.windowFrame(scope: scope),
+                          winRect.width >= 1, winRect.height >= 1 else {
+                        return makeMCPToolJSON(isError: true, value: .object([
+                            "code": .string(ExecutionErrorCode.staleScope.rawValue),
+                            "message": .string("Unable to resolve target window frame")
+                        ]))
+                    }
+                    resolvedRect = winRect
+                } else {
+                    var elemRect = backendToUse.elementFrame(handle: ref, scope: scope)
+                    if elemRect == nil {
+                        _ = try? backendToUse.scanScope(scope: scope, withinHandle: nil)
+                        elemRect = backendToUse.elementFrame(handle: ref, scope: scope)
+                    }
+                    guard let rect = elemRect, rect.width >= 1, rect.height >= 1 else {
+                        return makeMCPToolJSON(isError: true, value: .object([
+                            "code": .string(ExecutionErrorCode.notFound.rawValue),
+                            "message": .string("Element ref '\(ref)' not found or has no visible screen frame")
+                        ]))
+                    }
+                    resolvedRect = rect
+                }
+            } else if let rawVref = obj["vref"] {
+                guard options.stage >= .p3 || options.includeVisualInspect else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.denied.rawValue),
+                        "message": .string("annotate(vref) requires Phase 3 (p3_vision)")
+                    ]))
+                }
+                guard let vref = rawVref.stringValue, !vref.isEmpty, vref.count <= 64 else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                        "message": .string("annotate vref must be 1..64 chars")
+                    ]))
+                }
+                guard let winFrame = backendToUse.windowFrame(scope: scope),
+                      winFrame.width > 0, winFrame.height > 0 else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.staleScope.rawValue),
+                        "message": .string("Unable to resolve window frame for visual coordinate mapping")
+                    ]))
+                }
+                switch visualHandleStore.resolve(vref: vref, scope: scope, currentRev: rec.rev) {
+                case .failure(let code):
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(code.rawValue),
+                        "message": .string("Visual handle '\(vref)' not found or stale")
+                    ]))
+                case .success(let vHandle):
+                    switch VisionCoordinateMapper.mapToScreenPoint(handle: vHandle, currentWindowFrame: winFrame) {
+                    case .failure(let code):
+                        return makeMCPToolJSON(isError: true, value: .object([
+                            "code": .string(code.rawValue),
+                            "message": .string("Window moved since visual inspection; re-run inspect_region")
+                        ]))
+                    case .success(let mapped):
+                        resolvedRect = mapped.screenRect
+                    }
+                }
+            } else if let rawWhere = obj["where"] {
+                let selector: AXSelector
+                switch PlanValidator.parseStandaloneSelector(rawWhere) {
+                case .failure(let err):
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(err.code.rawValue),
+                        "message": .string(err.reason)
+                    ]))
+                case .success(let sel):
+                    selector = sel
+                }
+                let scan: AXScanTree
+                do {
+                    scan = try backendToUse.scanScope(scope: scope, withinHandle: selector.within)
+                } catch {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.staleScope.rawValue),
+                        "message": .string("Scope window became stale or unreadable")
+                    ]))
+                }
+                let matches = SelectorMatcher.filter(root: scan.root, selector: selector)
+                if matches.isEmpty {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.notFound.rawValue),
+                        "message": .string("No element matched selector")
+                    ]))
+                }
+                if matches.count > 1 {
+                    let candidates: [JSONValue] = matches.prefix(3).map { node in
+                        .object([
+                            "ref": .string(node.handle),
+                            "role": .string(node.snapshot.role),
+                            "text": node.snapshot.text.map { .string(String($0.prefix(80))) } ?? .null
+                        ])
+                    }
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.ambiguous.rawValue),
+                        "message": .string("Selector matched \(matches.count) elements; narrow selector or pass exact 'ref'"),
+                        "total_matches": .int(matches.count),
+                        "candidates": .array(candidates)
+                    ]))
+                }
+                guard let rect = backendToUse.elementFrame(handle: matches[0].handle, scope: scope),
+                      rect.width >= 1, rect.height >= 1 else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.insufficientEvidence.rawValue),
+                        "message": .string("Matched element has no visible screen frame")
+                    ]))
+                }
+                resolvedRect = rect
+            } else {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                    "message": .string("Missing annotation target")
+                ]))
+            }
+
+            let annId = "ann_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
+            let overlayRect = OverlayRect(resolvedRect)
+            let annotation = ScreenAnnotationState(
+                annotationId: annId,
+                targetFrame: overlayRect,
+                label: label,
+                style: style,
+                color: color,
+                durationMs: durationMs
+            )
+            overlayTracker.updateAnnotation(annotation)
+            var responseObj: [String: JSONValue] = [
+                "status": .string("annotated"),
+                "annotation_id": .string(annId),
+                "style": .string(style.rawValue),
+                "color": .string(color.rawValue),
+                "duration_ms": .int(durationMs),
+                "frame": .object([
+                    "x": .double(overlayRect.x),
+                    "y": .double(overlayRect.y),
+                    "width": .double(overlayRect.width),
+                    "height": .double(overlayRect.height)
+                ])
+            ]
+            if let label {
+                responseObj["label"] = .string(label)
+            }
+            return makeMCPToolJSON(isError: false, value: .object(responseObj))
+
+        default:
+            return makeMCPToolJSON(isError: true, value: .object([
+                "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                "message": .string("annotate op must be 'show' or 'clear'")
+            ]))
+        }
     }
 
     private func handleInspectRegion(args: JSONValue) -> JSONValue {

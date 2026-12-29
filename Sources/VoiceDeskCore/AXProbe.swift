@@ -28,6 +28,15 @@ public enum AXProbe {
         AXIsProcessTrusted()
     }
 
+    /// Shows macOS's Accessibility consent prompt only after an explicit user action.
+    /// The caller must still open the Accessibility settings pane when this returns false,
+    /// because macOS does not guarantee that its prompt remains visible for accessory apps.
+    public static func requestAccessibilityPermission() -> Bool {
+        // Use the documented key literal to avoid the C importer's non-Sendable global CFString variable.
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        return AXIsProcessTrustedWithOptions(options)
+    }
+
     /// Lists visible standard windows (layer 0) without reading or persisting window titles or private content.
     public static func listStandardWindows(limit: Int = 24) -> [VisibleWindowSummary] {
         guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {

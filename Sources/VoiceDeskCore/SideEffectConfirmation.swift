@@ -29,6 +29,47 @@ public struct OverlayRect: Sendable, Codable, Equatable {
     }
 }
 
+public enum AnnotationStyle: String, Sendable, Codable, CaseIterable, Equatable {
+    case arrow
+    case ring
+    case box
+}
+
+public enum AnnotationColor: String, Sendable, Codable, CaseIterable, Equatable {
+    case accent
+    case amber
+    case green
+}
+
+/// Active Tutor screen annotation broadcast over `LocalControlChannel` (`mcp__skydive__annotate`).
+public struct ScreenAnnotationState: Sendable, Codable, Equatable {
+    public let annotationId: String
+    public let targetFrame: OverlayRect
+    public let label: String?
+    public let style: AnnotationStyle
+    public let color: AnnotationColor
+    public let durationMs: Int
+    public let updatedAtUptimeNs: UInt64
+
+    public init(
+        annotationId: String,
+        targetFrame: OverlayRect,
+        label: String? = nil,
+        style: AnnotationStyle = .arrow,
+        color: AnnotationColor = .accent,
+        durationMs: Int = 6000,
+        updatedAtUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) {
+        self.annotationId = annotationId
+        self.targetFrame = targetFrame
+        self.label = label
+        self.style = style
+        self.color = color
+        self.durationMs = durationMs
+        self.updatedAtUptimeNs = updatedAtUptimeNs
+    }
+}
+
 /// Real-time execution & highlight state broadcast over `LocalControlChannel` to drive the top-center Capsule HUD
 /// and full-screen click-through target highlight overlay.
 public struct ExecutionOverlayState: Sendable, Codable, Equatable {
@@ -61,10 +102,11 @@ public struct ExecutionOverlayState: Sendable, Codable, Equatable {
     }
 }
 
-/// Thread-safe holder of the current execution overlay state with push-change notification hooks.
+/// Thread-safe holder of the current execution overlay and Tutor annotation state with push-change notification hooks.
 public final class ExecutionOverlayTracker: Sendable {
     private struct Storage: Sendable {
         var state = ExecutionOverlayState(phase: .idle)
+        var annotation: ScreenAnnotationState?
         var observers: [UUID: @Sendable () -> Void] = [:]
     }
 
@@ -91,9 +133,18 @@ public final class ExecutionOverlayTracker: Sendable {
         for cb in cbs { cb() }
     }
 
+    public func updateAnnotation(_ annotation: ScreenAnnotationState?) {
+        let cbs = lock.withLock { storage -> [@Sendable () -> Void] in
+            storage.annotation = annotation
+            return Array(storage.observers.values)
+        }
+        for cb in cbs { cb() }
+    }
+
     public func clear() {
         let cbs = lock.withLock { storage -> [@Sendable () -> Void] in
             storage.state = ExecutionOverlayState(phase: .idle)
+            storage.annotation = nil
             return Array(storage.observers.values)
         }
         for cb in cbs { cb() }
@@ -101,6 +152,10 @@ public final class ExecutionOverlayTracker: Sendable {
 
     public func snapshot() -> ExecutionOverlayState {
         lock.withLock { $0.state }
+    }
+
+    public func annotationSnapshot() -> ScreenAnnotationState? {
+        lock.withLock { $0.annotation }
     }
 }
 

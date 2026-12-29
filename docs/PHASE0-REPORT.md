@@ -5,7 +5,7 @@
   - 硬件：**Apple M5**（`arm64`）
   - 系统：**macOS 26.4.1（Build 25E253）**
   - 工具链：**Apple Swift 6.3.1**（CommandLineTools SDK `MacOSX26.4.sdk`，无独立 `Xcode.app`）
-  - 代码签名：钥匙串当前 `0 valid identities found`（无 `Apple Development` 证书），`build/VoiceDesk.app` 采用 ad-hoc 签名（`codesign --verify --verbose=2` 通过；注意：重新编译变更二进制哈希后 macOS TCC 授权需重认，正式开发建议配置固定 `Apple Development` 证书）
+   - 代码签名：`build.sh` 优先使用 `VOICEDESK_SIGNING_IDENTITY`、`Apple Development` 或其他本机有效 codesigning 身份（如 `WeSnap Dev`）的稳定证书签名，使指定要求绑定证书而非 cdhash，重建后 TCC 权限可保留；仅在无任何有效证书时退回 ad-hoc（届时每次变更二进制哈希后 macOS TCC 授权需重认）。
   - 目标宿主：`/Applications/DeepSeek Harness.app`（`com.deepseek.dsh`，**0.4.0-rc.1**，内置 Node `24.22.3`）
 
 ---

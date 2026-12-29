@@ -1,0 +1,41 @@
+{
+    "configurations": [
+        {
+            "name": "debug",
+            "type": "go",
+            "request": "launch",
+            "mode": "debug",
+            "program": "${workspaceFolder}",
+            "cwd": "${workspaceFolder}",
+            "args": [
+                "-c=./conf/app_dev.toml"
+            ],
+            "stopOnEntry": false,
+            "hideSystemGoroutines": true,
+            "showGlobalVariables": true,
+            "trace": "warn",
+            "showRegisters": true,
+            "showLog": true
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:VoiceDesk}",
+            "name": "Debug VoiceDesk",
+            "target": "VoiceDesk",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug VoiceDesk"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:VoiceDesk}",
+            "name": "Release VoiceDesk",
+            "target": "VoiceDesk",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release VoiceDesk"
+        }
+    ]
+}

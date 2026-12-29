@@ -14,12 +14,16 @@ import * as bridgePlugin from '../bundles/voicedesk-dsh-bridge/index.js'
 
 function createMockCtx() {
   const preExecuteHandlers = []
+  const eventHandlers = new Map()
   const disposeCalls = []
   const transcripts = { s1: [], s2: [] }
   const promptCalls = []
   const cancelCalls = []
   const listCalls = []
+  const modelSelectCalls = []
   const seenRequestIds = new Set()
+  const defaultSelection = { provider: 'deepseek-account', model: 'k3.1-pro', reasoningEffort: 'high' }
+  const modelSelections = { s1: null, s2: null }
   const sessions = [
     { sessionId: 's1', title: 'Session One', running: false },
     { sessionId: 's2', title: 'Session Two', running: true },
@@ -27,12 +31,21 @@ function createMockCtx() {
 
   const ctx = {
     on(event, handler) {
-      assert.equal(event, 'tools/pre-execute')
-      preExecuteHandlers.push(handler)
+      if (event === 'tools/pre-execute') {
+        preExecuteHandlers.push(handler)
+        return () => {
+          disposeCalls.push(event)
+          const idx = preExecuteHandlers.indexOf(handler)
+          if (idx !== -1) preExecuteHandlers.splice(idx, 1)
+        }
+      }
+      if (!eventHandlers.has(event)) eventHandlers.set(event, [])
+      const list = eventHandlers.get(event)
+      list.push(handler)
       return () => {
         disposeCalls.push(event)
-        const idx = preExecuteHandlers.indexOf(handler)
-        if (idx !== -1) preExecuteHandlers.splice(idx, 1)
+        const idx = list.indexOf(handler)
+        if (idx !== -1) list.splice(idx, 1)
       }
     },
     sessionController: {
@@ -67,10 +80,70 @@ function createMockCtx() {
         if (s) s.title = req.title
         return { title: req.title, seq: 1 }
       },
+      async projections(req) {
+        return {
+          kind: 'sequenced',
+          values: { modelSelection: { lastUsed: null, next: modelSelections[req.sessionId] ?? null } },
+        }
+      },
+      async state(req) {
+        const s = sessions.find(x => x.sessionId === req.sessionId)
+        return {
+          cursor: 10,
+          active: true,
+          running: Boolean(s?.running),
+          queue: [],
+          pendingInput: req.sessionId === 's1' ? ['question'] : [],
+        }
+      },
+      async resolveAgent(sessionId) {
+        assert.ok(Object.hasOwn(transcripts, sessionId), `unknown mock session ${sessionId}`)
+        return {
+          agent: {
+            model: {
+              select(selection) {
+                modelSelectCalls.push({ sessionId, selection: { ...selection } })
+                modelSelections[sessionId] = { ...selection }
+              },
+            },
+          },
+        }
+      },
+    },
+    modelController: {
+      async catalog() {
+        return {
+          default: { ...defaultSelection },
+          groups: [{
+            id: 'deepseek-account',
+            name: 'DeepSeek Account',
+            models: [
+              { id: 'k3.1-pro', name: 'K3.1 Pro' },
+              { id: 'k3.1-mini', name: 'K3.1 Mini' },
+            ],
+          }],
+          failures: [],
+        }
+      },
+    },
+    llm: {
+      async resolveCallConfig(selection) {
+        assert.equal(selection.provider, 'deepseek-account')
+        return selection
+      },
     },
   }
 
-  return { ctx, preExecuteHandlers, disposeCalls, transcripts, promptCalls, cancelCalls, listCalls, sessions }
+  function emit(event, ...args) {
+    for (const h of eventHandlers.get(event) ?? []) {
+      h(...args)
+    }
+  }
+
+  return {
+    ctx, emit, preExecuteHandlers, eventHandlers, disposeCalls, transcripts, promptCalls, cancelCalls, listCalls, sessions,
+    defaultSelection, modelSelections, modelSelectCalls,
+  }
 }
 
 async function runFence(state, sessionId, toolName = 'mcp__skydive__act', nextFn = null) {
@@ -153,7 +226,7 @@ const delay = (ms) => new Promise(r => setTimeout(r, ms))
 
 async function main() {
   assert.equal(bridgePlugin.name, 'voicedesk-dsh-bridge')
-  assert.deepEqual(bridgePlugin.inject, ['sessionController', 'tools'])
+  assert.deepEqual(bridgePlugin.inject, ['sessionController', 'modelController', 'llm', 'tools'])
   assert.equal(typeof bridgePlugin.apply, 'function')
 
   const tmpRoot = fs.mkdtempSync('/tmp/vd-bridge-test-')
@@ -247,6 +320,125 @@ async function main() {
     assert.equal((await request(sockPath, { op: 'list_sessions' })).ok, true)
     console.log('PASS 8: abrupt disconnects and malformed payloads handled cleanly')
 
+    // 8A. Model directory, session-local selection and restore-default use the same auto-session route.
+    const initialModel = await request(sockPath, { op: 'get_model_state' })
+    assert.equal(initialModel.ok, true)
+    assert.equal(initialModel.sessionId, 's2')
+    assert.deepEqual(initialModel.current, state.defaultSelection)
+    assert.deepEqual(initialModel.groups[0].models.map(model => model.id), ['k3.1-pro', 'k3.1-mini'])
+
+    const switched = await request(sockPath, {
+      op: 'select_model', provider: 'deepseek-account', model: 'k3.1-mini',
+    })
+    assert.equal(switched.ok, true)
+    assert.equal(switched.sessionId, 's2')
+    assert.deepEqual(switched.selected, { provider: 'deepseek-account', model: 'k3.1-mini' })
+    assert.deepEqual(state.defaultSelection, { provider: 'deepseek-account', model: 'k3.1-pro', reasoningEffort: 'high' })
+    assert.equal(state.modelSelections.s1, null, 'another Session must not inherit the route')
+
+    const restored = await request(sockPath, { op: 'restore_default_model' })
+    assert.equal(restored.ok, true)
+    assert.deepEqual(restored.selected, state.defaultSelection)
+    assert.deepEqual((await request(sockPath, { op: 'get_model_state' })).current, state.defaultSelection)
+
+    const invalidModel = await request(sockPath, { op: 'select_model', provider: 'deepseek-account', model: 'missing' })
+    assert.equal(invalidModel.ok, false)
+    assert.equal(invalidModel.code, 'MODEL_UNAVAILABLE')
+    assert.equal(state.modelSelectCalls.length, 2)
+    console.log('PASS 8A: model catalog, session-local switch and dynamic default restoration work')
+
+    // 8B. Passive session state and steer-mode prompts target one explicit Session without cancelling others.
+    const busyState = await request(sockPath, { op: 'get_session_state', sessionId: 's1' })
+    assert.equal(busyState.ok, true)
+    assert.equal(busyState.sessionId, 's1')
+    assert.deepEqual(busyState.pendingInput, ['question'])
+    const idleState = await request(sockPath, { op: 'get_session_state', sessionId: 's2' })
+    assert.equal(idleState.ok, true)
+    assert.equal(idleState.running, false)
+    const steer = await request(sockPath, {
+      op: 'bind_and_prompt', sessionId: 's2', requestId: 'req-steer-1', text: '改成蓝色', delivery: 'steer',
+    })
+    assert.equal(steer.ok, true)
+    assert.equal(state.promptCalls.at(-1).req.mode, 'steer')
+    assert.equal(state.promptCalls.at(-1).req.sessionId, 's2')
+    state.sessions.find(s => s.sessionId === 's1').running = true
+    state.sessions.find(s => s.sessionId === 's2').running = true
+    const cancelOne = await request(sockPath, { op: 'cancel_session', sessionId: 's2' })
+    assert.equal(cancelOne.ok, true)
+    assert.equal(state.sessions.find(s => s.sessionId === 's2').running, false)
+    assert.equal(state.sessions.find(s => s.sessionId === 's1').running, true)
+    state.sessions.find(s => s.sessionId === 's1').running = false
+    console.log('PASS 8B: session state, steer delivery and per-session cancel isolation work')
+
+    // 8C. Live assistant reply streaming (`subscribe_events`), `get_session_state.assistantReply`,
+    //     and dynamic active-session following when user switches sessions in DSH UI.
+    const streamFrames = []
+    const subConn = await new Promise((resolve, reject) => {
+      const c = net.createConnection(sockPath)
+      let subBuf = ''
+      c.setEncoding('utf8')
+      c.on('connect', () => {
+        c.write(`${JSON.stringify({ op: 'subscribe_events' })}\n`)
+      })
+      c.on('data', (chunk) => {
+        subBuf += chunk
+        let nl
+        while ((nl = subBuf.indexOf('\n')) !== -1) {
+          const line = subBuf.slice(0, nl).trim()
+          subBuf = subBuf.slice(nl + 1)
+          if (!line) continue
+          const parsed = JSON.parse(line)
+          streamFrames.push(parsed)
+          if (parsed.type === 'ready') resolve(c)
+        }
+      })
+      c.on('error', reject)
+    })
+
+    const mockAgentS1 = { session: { id: 's1', header: { origin: null } } }
+    state.emit('agent/assistant-stream', {
+      agent: mockAgentS1,
+      frame: { type: 'start', attemptId: 'att-1', turn: 1, step: 1, revision: 1 },
+    })
+    // Reasoning delta must NOT be pushed to voice/subtitle subscribers
+    state.emit('agent/assistant-stream', {
+      agent: mockAgentS1,
+      frame: { type: 'chunk', attemptId: 'att-1', chunk: { type: 'reasoning-delta', index: 0, text: 'secret thought' } },
+    })
+    state.emit('agent/assistant-stream', {
+      agent: mockAgentS1,
+      frame: { type: 'chunk', attemptId: 'att-1', chunk: { type: 'text-delta', index: 1, text: '我已经看到' } },
+    })
+    state.emit('agent/assistant-stream', {
+      agent: mockAgentS1,
+      frame: { type: 'chunk', attemptId: 'att-1', chunk: { type: 'text-delta', index: 1, text: '右上角的设置按钮了。' } },
+    })
+    await delay(25)
+    const midSnap = await request(sockPath, { op: 'get_session_state', sessionId: 's1' })
+    assert.equal(midSnap.assistantReply.text, '我已经看到右上角的设置按钮了。')
+    assert.equal(midSnap.assistantReply.streaming, true)
+
+    state.emit('agent/assistant-stream', {
+      agent: mockAgentS1,
+      frame: { type: 'end', attemptId: 'att-1', revision: 4 },
+    })
+    await delay(25)
+    const doneSnap = await request(sockPath, { op: 'get_session_state', sessionId: 's1' })
+    assert.equal(doneSnap.assistantReply.streaming, false)
+    assert.equal(doneSnap.assistantReply.text, '我已经看到右上角的设置按钮了。')
+    assert.equal(streamFrames.some(f => f.type === 'assistant_delta' && f.delta === '我已经看到'), true)
+    assert.equal(streamFrames.some(f => f.text?.includes('secret thought')), false)
+    assert.equal(streamFrames.some(f => f.type === 'assistant_done' && f.sessionId === 's1'), true)
+
+    // Dynamic session switch: if s2 gets a fresher updatedAt in DSH UI, auto-route follows s2!
+    const nowTs = Date.now() + 5000
+    state.sessions.find(s => s.sessionId === 's1').updatedAt = nowTs - 10000
+    state.sessions.find(s => s.sessionId === 's2').updatedAt = nowTs
+    const switchedState = await request(sockPath, { op: 'get_session_state' })
+    assert.equal(switchedState.sessionId, 's2')
+    subConn.destroy()
+    console.log('PASS 8C: live assistant stream push, reasoning filter, and dynamic session following work')
+
     // 9. Dispose cleans socket and listener
     dispose()
     assert.equal(fs.existsSync(sockPath), false)
@@ -339,7 +531,7 @@ async function main() {
       disposeEdge()
     }
 
-    console.log('PASS ALL 12 bridge test groups')
+    console.log('PASS ALL 14 bridge test groups')
   } catch (err) {
     failure = err
   } finally {
