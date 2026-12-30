@@ -233,7 +233,7 @@ struct VoiceDeskCoreTests {
         #expect(!corrected.contains("张三"))
     }
 
-    @Test("DSH model-state decoding preserves providers, current route and default route")
+    @Test("DSH model-state decoding preserves providers, current route, default route and auxiliary route")
     func modelStateDecoding() throws {
         let value = try JSONValue.parse(#"""
         {
@@ -241,6 +241,7 @@ struct VoiceDeskCoreTests {
           "sessionId": "s-current",
           "current": {"provider":"deepseek-account","model":"k3.1-mini"},
           "default": {"provider":"deepseek-account","model":"k3.1-pro","reasoningEffort":"high"},
+          "auxiliary": {"provider":"kimi-coding","model":"kimi-k3.2-flash","reasoningEffort":"high"},
           "groups": [{
             "id":"deepseek-account",
             "name":"DeepSeek Account",
@@ -261,24 +262,52 @@ struct VoiceDeskCoreTests {
             model: "k3.1-pro",
             reasoningEffort: "high"
         ))
+        #expect(state.auxiliarySelection == BridgeModelSelection(
+            provider: "kimi-coding",
+            model: "kimi-k3.2-flash",
+            reasoningEffort: "high"
+        ))
+        #expect(state.preferredVoiceModel == state.auxiliarySelection)
         #expect(state.providers.count == 1)
         #expect(state.providers[0].models.map(\.id) == ["deepseek-account/k3.1-pro", "deepseek-account/k3.1-mini"])
+
+        // When auxiliary is null or omitted, preferredVoiceModel falls back to defaultSelection.
+        let noAuxValue = try JSONValue.parse(#"""
+        {
+          "ok": true,
+          "sessionId": "s-current",
+          "current": {"provider":"deepseek-account","model":"k3.1-pro","reasoningEffort":"high"},
+          "default": {"provider":"deepseek-account","model":"k3.1-pro","reasoningEffort":"high"},
+          "auxiliary": null,
+          "groups": [],
+          "failures": []
+        }
+        """#)
+        let noAuxState = try HostBridgeClient.decodeModelState(try #require(noAuxValue.objectValue))
+        #expect(noAuxState.auxiliarySelection == nil)
+        #expect(noAuxState.preferredVoiceModel == noAuxState.defaultSelection)
     }
 
-    @Test("DSH model-selection decoding retains default reasoning effort")
+    @Test("DSH model-selection decoding retains default and auxiliary routes")
     func modelSelectionResultDecoding() throws {
         let value = try JSONValue.parse(#"""
         {
           "ok": true,
           "sessionId": "s-current",
           "selected": {"provider":"deepseek-account","model":"k3.1-pro","reasoningEffort":"high"},
-          "default": {"provider":"deepseek-account","model":"k3.1-pro","reasoningEffort":"high"}
+          "default": {"provider":"deepseek-account","model":"k3.1-pro","reasoningEffort":"high"},
+          "auxiliary": {"provider":"kimi-coding","model":"kimi-k3.2-flash","reasoningEffort":"low"}
         }
         """#)
         let result = try HostBridgeClient.decodeModelSelectionResult(try #require(value.objectValue))
 
         #expect(result.selected == result.defaultSelection)
         #expect(result.selected.reasoningEffort == "high")
+        #expect(result.auxiliarySelection == BridgeModelSelection(
+            provider: "kimi-coding",
+            model: "kimi-k3.2-flash",
+            reasoningEffort: "low"
+        ))
     }
 
     @Test("Session state decoding distinguishes running, queued and input-required sessions")

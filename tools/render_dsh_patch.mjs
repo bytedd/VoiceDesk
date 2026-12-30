@@ -204,6 +204,8 @@ const yaml = [
   '      config:',
   `        socketPath: ${q(opts.bridgeSocket)}`,
   '        allowAllSessions: true',
+  '    - id: auxiliary-model-voicedesk-voice',
+  `      name: ${q('@deepseek-ai/dsh-auxiliary-model/slot')}`,
   '    - id: skydive-local-mcp',
   `      name: ${q('@deepseek-ai/dsh-mcp-client')}`,
   '      config:',
@@ -222,6 +224,10 @@ const expected = [
     id: 'voicedesk-host-bridge',
     name: '@voicedesk/dsh-bridge',
     config: { socketPath: opts.bridgeSocket, allowAllSessions: true },
+  },
+  {
+    id: 'auxiliary-model-voicedesk-voice',
+    name: '@deepseek-ai/dsh-auxiliary-model/slot',
   },
   {
     id: 'skydive-local-mcp',

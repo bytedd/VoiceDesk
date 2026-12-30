@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import QuartzCore
 import SwiftUI
 import VoiceDeskCore
 
@@ -124,7 +125,10 @@ final class AnnotationOverlayController {
     private var window: NSWindow?
     private var canvasView: AnnotationCanvasView?
     private var dismissTimer: Timer?
+    private var trackingTimer: Timer?
     private var activeAnnotationId: String?
+    private var trackedWindowId: Int?
+    private var trackedInitialWindowFrame: CGRect?
 
     func show(_ annotation: ScreenAnnotationState) {
         let targetFrameQuartz = annotation.targetFrame.cgRect
@@ -161,7 +165,7 @@ final class AnnotationOverlayController {
             win.isOpaque = false
             win.backgroundColor = .clear
             win.hasShadow = false
-            win.level = .floating
+            win.level = .statusBar
             win.ignoresMouseEvents = true
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
@@ -180,11 +184,15 @@ final class AnnotationOverlayController {
             targetRect: localRect,
             label: annotation.label,
             style: annotation.style,
-            color: annotation.color
+            color: annotation.color,
+            animatePulse: true
         )
         win.orderFrontRegardless()
 
         activeAnnotationId = annotation.annotationId
+        trackedWindowId = annotation.targetWindowId
+        trackedInitialWindowFrame = annotation.targetWindowFrame?.cgRect
+
         dismissTimer?.invalidate()
         let expectedId = annotation.annotationId
         let seconds = max(1.0, min(30.0, Double(annotation.durationMs) / 1000.0))
@@ -196,12 +204,39 @@ final class AnnotationOverlayController {
         }
         RunLoop.main.add(timer, forMode: .common)
         dismissTimer = timer
+
+        trackingTimer?.invalidate()
+        trackingTimer = nil
+        if let wid = annotation.targetWindowId, let initialFrame = annotation.targetWindowFrame?.cgRect {
+            let track = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.activeAnnotationId == expectedId else { return }
+                    guard let current = AXProbe.windowBounds(windowId: wid) else {
+                        self.hide()
+                        return
+                    }
+                    let dx = abs(current.origin.x - initialFrame.origin.x)
+                    let dy = abs(current.origin.y - initialFrame.origin.y)
+                    let dw = abs(current.size.width - initialFrame.size.width)
+                    let dh = abs(current.size.height - initialFrame.size.height)
+                    if max(max(dx, dy), max(dw, dh)) > 24.0 {
+                        self.hide()
+                    }
+                }
+            }
+            RunLoop.main.add(track, forMode: .common)
+            trackingTimer = track
+        }
     }
 
     func hide() {
         dismissTimer?.invalidate()
         dismissTimer = nil
+        trackingTimer?.invalidate()
+        trackingTimer = nil
         activeAnnotationId = nil
+        trackedWindowId = nil
+        trackedInitialWindowFrame = nil
         canvasView?.clear()
         window?.orderOut(nil)
     }
@@ -215,7 +250,7 @@ final class AnnotationOverlayController {
         color: AnnotationColor = .accent
     ) -> NSView {
         let view = AnnotationCanvasView(frame: CGRect(origin: .zero, size: canvasSize))
-        view.configure(targetRect: targetRect, label: label, style: style, color: color)
+        view.configure(targetRect: targetRect, label: label, style: style, color: color, animatePulse: false)
         return view
     }
 
@@ -240,24 +275,63 @@ final class AnnotationOverlayController {
         private var label: String?
         private var style: AnnotationStyle = .arrow
         private var colorTheme: AnnotationColor = .accent
+        private var pulseLayer: CAShapeLayer?
 
         func configure(
             targetRect: CGRect,
             label: String?,
             style: AnnotationStyle,
-            color: AnnotationColor
+            color: AnnotationColor,
+            animatePulse: Bool = false
         ) {
             self.targetRect = targetRect
             self.label = label
             self.style = style
             self.colorTheme = color
             self.needsDisplay = true
+            updatePulseLayer(targetRect: targetRect, animate: animatePulse)
         }
 
         func clear() {
             self.targetRect = nil
             self.label = nil
+            pulseLayer?.removeFromSuperlayer()
+            pulseLayer = nil
             self.needsDisplay = true
+        }
+
+        private func updatePulseLayer(targetRect: CGRect, animate: Bool) {
+            pulseLayer?.removeFromSuperlayer()
+            pulseLayer = nil
+            guard animate else { return }
+            wantsLayer = true
+            guard let rootLayer = layer else { return }
+
+            let padded = targetRect.insetBy(dx: -8, dy: -8)
+            let radius = min(14, min(padded.width, padded.height) * 0.34)
+            let ring = CAShapeLayer()
+            ring.frame = padded
+            ring.path = CGPath(roundedRect: CGRect(origin: .zero, size: padded.size), cornerWidth: radius, cornerHeight: radius, transform: nil)
+            ring.fillColor = NSColor.clear.cgColor
+            ring.strokeColor = resolvedStrokeColor.withAlphaComponent(0.65).cgColor
+            ring.lineWidth = 2.5
+
+            let scaleAnim = CABasicAnimation(keyPath: "transform.scale")
+            scaleAnim.fromValue = 1.0
+            scaleAnim.toValue = 1.12
+            let opacityAnim = CABasicAnimation(keyPath: "opacity")
+            opacityAnim.fromValue = 0.72
+            opacityAnim.toValue = 0.0
+
+            let group = CAAnimationGroup()
+            group.animations = [scaleAnim, opacityAnim]
+            group.duration = 1.35
+            group.repeatCount = .infinity
+            group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            ring.add(group, forKey: "voicedesk.annotation.pulse")
+
+            rootLayer.addSublayer(ring)
+            pulseLayer = ring
         }
 
         private var resolvedStrokeColor: NSColor {
@@ -441,6 +515,12 @@ final class AnnotationOverlayController {
 final class CapsuleHUDController {
     private var panel: NonActivatingCapsulePanel?
     private var hostingView: NSHostingView<AnyView>?
+    private var moveObserver: NSObjectProtocol?
+    private var isProgrammaticFrameUpdate: Bool = false
+    /// Screen number (`NSScreenNumber`) where the capsule is currently anchored so dual-monitor cursor movement never teleports it.
+    private var anchoredScreenNumber: NSNumber?
+    /// Optional user-dragged top-center anchor point relative to the anchored screen's `visibleFrame.origin`.
+    private var userDraggedTopCenterOffset: CGPoint?
 
     private final class NonActivatingCapsulePanel: NSPanel {
         var allowKeyForInput: Bool = false
@@ -463,11 +543,21 @@ final class CapsuleHUDController {
             p.isOpaque = false
             p.backgroundColor = .clear
             p.hasShadow = true
-            p.level = .floating
+            p.level = .statusBar
             p.hidesOnDeactivate = false
-            p.isMovableByWindowBackground = false
+            p.isMovableByWindowBackground = true
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
             self.panel = p
+
+            moveObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didMoveNotification,
+                object: p,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.recordUserDragPosition()
+                }
+            }
         }
 
         guard let p = panel else { return }
@@ -484,14 +574,31 @@ final class CapsuleHUDController {
             self.hostingView = hosting
         }
 
-        let targetFrame = topCenterFrame(size: preferredSize)
+        let targetFrame = anchoredFrame(size: preferredSize, preserveExistingScreen: p.isVisible || anchoredScreenNumber != nil)
+        isProgrammaticFrameUpdate = true
         if p.isVisible {
             p.setFrame(targetFrame, display: true, animate: true)
         } else {
             p.setFrame(targetFrame, display: true, animate: false)
             p.orderFrontRegardless()
         }
+        isProgrammaticFrameUpdate = false
 
+        if allowKeyForInput {
+            p.makeKey()
+        }
+    }
+
+    /// Smoothly updates the visible panel size around its current anchor without resetting SwiftUI view identity.
+    func resize(to preferredSize: CGSize, allowKeyForInput: Bool) {
+        guard let p = panel, p.isVisible else { return }
+        p.allowKeyForInput = allowKeyForInput
+        let targetFrame = anchoredFrame(size: preferredSize, preserveExistingScreen: true)
+        if p.frame != targetFrame {
+            isProgrammaticFrameUpdate = true
+            p.setFrame(targetFrame, display: true, animate: true)
+            isProgrammaticFrameUpdate = false
+        }
         if allowKeyForInput {
             p.makeKey()
         }
@@ -499,6 +606,26 @@ final class CapsuleHUDController {
 
     func hide() {
         panel?.orderOut(nil)
+    }
+
+    /// Resets any custom user drag position and re-anchors the capsule to top-center of the current screen.
+    func resetPosition() {
+        userDraggedTopCenterOffset = nil
+        anchoredScreenNumber = nil
+        guard let p = panel, p.isVisible else { return }
+        let targetFrame = anchoredFrame(size: p.frame.size, preserveExistingScreen: false)
+        isProgrammaticFrameUpdate = true
+        p.setFrame(targetFrame, display: true, animate: true)
+        isProgrammaticFrameUpdate = false
+    }
+
+    /// Called when macOS display arrangement changes so the capsule stays cleanly inside visible bounds.
+    func handleScreenParametersChanged() {
+        guard let p = panel, p.isVisible else { return }
+        let targetFrame = anchoredFrame(size: p.frame.size, preserveExistingScreen: true)
+        isProgrammaticFrameUpdate = true
+        p.setFrame(targetFrame, display: true, animate: false)
+        isProgrammaticFrameUpdate = false
     }
 
     var currentFrame: CGRect? {
@@ -522,18 +649,59 @@ final class CapsuleHUDController {
         return cancelZone.contains(mouse)
     }
 
-    /// Computes top-center position on the screen containing the mouse cursor (falling back to main screen),
-    /// strictly inside `visibleFrame` so it automatically clears the menu bar and MacBook Notch safe area.
-    private func topCenterFrame(size: CGSize) -> NSRect {
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
+    private func recordUserDragPosition() {
+        guard !isProgrammaticFrameUpdate, let p = panel, p.isVisible else { return }
+        let center = CGPoint(x: p.frame.midX, y: p.frame.midY)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? p.screen else { return }
+        anchoredScreenNumber = Self.screenNumber(for: screen)
+        let vis = screen.visibleFrame
+        userDraggedTopCenterOffset = CGPoint(
+            x: p.frame.midX - vis.origin.x,
+            y: p.frame.maxY - vis.origin.y
+        )
+    }
+
+    private static func screenNumber(for screen: NSScreen) -> NSNumber? {
+        screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+    }
+
+    /// Computes capsule frame locked to its anchored display (preventing dual-monitor cursor teleporting)
+    /// while respecting any user drag offset and clamping safely inside `visibleFrame`.
+    private func anchoredFrame(size: CGSize, preserveExistingScreen: Bool) -> NSRect {
+        let screen: NSScreen?
+        if preserveExistingScreen,
+           let anchored = anchoredScreenNumber,
+           let matched = NSScreen.screens.first(where: { Self.screenNumber(for: $0) == anchored }) {
+            screen = matched
+        } else {
+            let mouse = NSEvent.mouseLocation
+            screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
+                ?? NSScreen.main
+                ?? NSScreen.screens.first
+            if let screen {
+                anchoredScreenNumber = Self.screenNumber(for: screen)
+            }
+        }
         guard let vis = screen?.visibleFrame else {
             return NSRect(x: 400, y: 760, width: size.width, height: size.height)
         }
-        let x = (vis.midX - size.width / 2.0).rounded()
-        let y = (vis.maxY - size.height - 12.0).rounded()
-        return NSRect(x: x, y: y, width: size.width, height: size.height)
+
+        let desiredX: CGFloat
+        let desiredY: CGFloat
+        if let custom = userDraggedTopCenterOffset {
+            desiredX = vis.origin.x + custom.x - size.width / 2.0
+            desiredY = vis.origin.y + custom.y - size.height
+        } else {
+            desiredX = vis.midX - size.width / 2.0
+            desiredY = vis.maxY - size.height - 12.0
+        }
+
+        let minX = vis.minX + 8.0
+        let maxX = max(minX, vis.maxX - size.width - 8.0)
+        let minY = vis.minY + 8.0
+        let maxY = max(minY, vis.maxY - size.height - 8.0)
+        let clampedX = min(max(desiredX, minX), maxX).rounded()
+        let clampedY = min(max(desiredY, minY), maxY).rounded()
+        return NSRect(x: clampedX, y: clampedY, width: size.width, height: size.height)
     }
 }

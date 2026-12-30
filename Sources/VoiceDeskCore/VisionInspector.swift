@@ -281,6 +281,13 @@ public enum VisionInspectorError: Error, Sendable, Equatable {
     case encodeFailed
 }
 
+public enum LocalVisionCaptureResult: Sendable, Equatable {
+    case captured(image: CroppedRegionPayload, appName: String, windowTitle: String?)
+    case permissionMissing
+    case privacyBlocked(reason: String)
+    case unavailable(reason: String)
+}
+
 /// On-device Vision OCR, Set-of-Mark (SoM) grid annotator, and bounded region crop helper for `inspect_region`.
 /// Strictly local for OCR: uses macOS `VNRecognizeTextRequest` with zero network/cloud upload.
 public enum VisionInspector {
@@ -534,6 +541,98 @@ public enum VisionInspector {
 
         _ = sem.wait(timeout: .now() + .seconds(3))
         return box.image
+    }
+
+    public static func hasScreenRecordingPermission() -> Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    @discardableResult
+    public static func requestScreenRecordingPermission() -> Bool {
+        CGRequestScreenCaptureAccess()
+    }
+
+    /// Captures the current frontmost non-self window strictly for on-device MLX VLM inspection.
+    /// Enforces `PrivacyGuard` (blocked password/auth apps + AXSecureTextField check) BEFORE capturing any pixels.
+    public static func captureFrontmostWindowForLocalVision(
+        ownPid: pid_t = getpid(),
+        maxDimension: Int = 896
+    ) -> LocalVisionCaptureResult {
+        guard CGPreflightScreenCaptureAccess() else {
+            return .permissionMissing
+        }
+        guard let targetWindow = AXProbe.listStandardWindows(limit: 12).first(where: { $0.ownerPid != ownPid }) else {
+            return .unavailable(reason: "未找到当前前台窗口")
+        }
+        let axInspect = AXIsProcessTrusted()
+            ? inspectFrontmostWindowPrivacyAndTitle(pid: targetWindow.ownerPid)
+            : (title: nil, hasSecureField: false)
+        if PrivacyGuard.isPrivacyBlockedApp(ownerName: targetWindow.ownerName, windowTitle: axInspect.title) {
+            return .privacyBlocked(reason: "隐私护栏已拦截敏感应用画面")
+        }
+        if axInspect.hasSecureField {
+            return .privacyBlocked(reason: "检测到密码/安全输入框，隐私护栏已拦截截屏")
+        }
+        guard let cgImage = captureWindowRegion(
+            windowId: targetWindow.windowId,
+            windowFrame: nil,
+            cropRect: nil
+        ) else {
+            return .unavailable(reason: "无法捕获当前窗口画面")
+        }
+        guard let encoded = encodeCroppedPNG(cgImage, maxDimension: maxDimension) else {
+            return .unavailable(reason: "窗口画面编码失败")
+        }
+        return .captured(image: encoded, appName: targetWindow.ownerName, windowTitle: axInspect.title)
+    }
+
+    private static func inspectFrontmostWindowPrivacyAndTitle(
+        pid: pid_t,
+        maxVisitedNodes: Int = 180
+    ) -> (title: String?, hasSecureField: Bool) {
+        let appEl = AXUIElementCreateApplication(pid)
+        func copyElement(_ el: AXUIElement, _ attr: CFString) -> AXUIElement? {
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, attr, &ref) == .success,
+                  let ref,
+                  CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+            return (ref as! AXUIElement)
+        }
+        func copyString(_ el: AXUIElement, _ attr: CFString) -> String? {
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, attr, &ref) == .success else { return nil }
+            return ref as? String
+        }
+        func copyChildren(_ el: AXUIElement) -> [AXUIElement]? {
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &ref) == .success else { return nil }
+            return ref as? [AXUIElement]
+        }
+
+        guard let win = copyElement(appEl, kAXFocusedWindowAttribute as CFString)
+            ?? copyElement(appEl, kAXMainWindowAttribute as CFString) else {
+            return (nil, false)
+        }
+        let title = copyString(win, kAXTitleAttribute as CFString)
+        var queue: [(AXUIElement, Int)] = [(win, 0)]
+        var head = 0
+        var visited = 0
+        while head < queue.count && visited < maxVisitedNodes {
+            let (el, depth) = queue[head]
+            head += 1
+            visited += 1
+            let role = copyString(el, kAXRoleAttribute as CFString) ?? ""
+            let subrole = copyString(el, kAXSubroleAttribute as CFString) ?? ""
+            if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+                return (title, true)
+            }
+            if depth < 7, let children = copyChildren(el) {
+                for child in children.prefix(24) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return (title, false)
     }
 
     private static func downscaleIfNeeded(_ image: CGImage, maxDimension: Int) -> CGImage {

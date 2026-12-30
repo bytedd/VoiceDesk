@@ -37,6 +37,18 @@ public enum AXProbe {
         return AXIsProcessTrustedWithOptions(options)
     }
 
+    private static let blockedSensitiveOwners: Set<String> = [
+        "SecurityAgent",
+        "Keychain Access",
+        "钥匙串访问",
+        "1Password",
+        "Bitwarden",
+        "Passwords",
+        "密码",
+        "CoreServicesUIAgent",
+        "loginwindow"
+    ]
+
     /// Lists visible standard windows (layer 0) without reading or persisting window titles or private content.
     public static func listStandardWindows(limit: Int = 24) -> [VisibleWindowSummary] {
         guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
@@ -62,6 +74,38 @@ public enum AXProbe {
             if results.count >= limit { break }
         }
         return results
+    }
+
+    /// Checks whether `windowId` is currently a visible standard layer-0 window that is neither VoiceDesk itself
+    /// nor a protected security/password-manager window. Used for dynamic global Skydive leases.
+    public static func isDynamicStandardWindowAuthorized(windowId: Int, excludingPid: pid_t = getpid()) -> Bool {
+        guard let rawList = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowId)) as? [[String: Any]],
+              let entry = rawList.first else {
+            return false
+        }
+        let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+        guard layer == 0 else { return false }
+        guard let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              pid != excludingPid else {
+            return false
+        }
+        let owner = (entry[kCGWindowOwnerName as String] as? String) ?? ""
+        if owner == "VoiceDesk" || blockedSensitiveOwners.contains(owner) {
+            return false
+        }
+        return true
+    }
+
+    /// Reads current Quartz screen bounds for a specific `CGWindowID` (used for live annotation drift tracking).
+    public static func windowBounds(windowId: Int) -> CGRect? {
+        guard let rawList = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowId)) as? [[String: Any]],
+              let entry = rawList.first,
+              let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
+              let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+              rect.width > 0, rect.height > 0 else {
+            return nil
+        }
+        return rect
     }
 
     /// Performs one bounded read-only AX tree sample across up to 3 on-screen apps to simulate realistic AX query load.

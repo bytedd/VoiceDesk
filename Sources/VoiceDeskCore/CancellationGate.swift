@@ -22,6 +22,7 @@ public struct TaskLease: Sendable, Codable, Equatable {
     public let allowIsolatedSearchSubmit: Bool
     public let allowVisualCrop: Bool
     public let requireSideEffectConfirmation: Bool
+    public let allowDynamicStandardWindows: Bool
     public let expiresAtUptimeNs: UInt64
 
     public init(
@@ -33,6 +34,7 @@ public struct TaskLease: Sendable, Codable, Equatable {
         allowIsolatedSearchSubmit: Bool,
         allowVisualCrop: Bool = false,
         requireSideEffectConfirmation: Bool = false,
+        allowDynamicStandardWindows: Bool = false,
         ttlMs: UInt64,
         nowUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
@@ -44,6 +46,7 @@ public struct TaskLease: Sendable, Codable, Equatable {
         self.allowIsolatedSearchSubmit = allowIsolatedSearchSubmit
         self.allowVisualCrop = allowVisualCrop
         self.requireSideEffectConfirmation = requireSideEffectConfirmation
+        self.allowDynamicStandardWindows = allowDynamicStandardWindows
         self.expiresAtUptimeNs = nowUptimeNs &+ (ttlMs &* 1_000_000)
     }
 
@@ -80,8 +83,21 @@ public final class CancellationGate: Sendable {
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let dynamicWindowAuthorizer: @Sendable (Int) -> Bool
 
-    public init() {}
+    public init(dynamicWindowAuthorizer: (@Sendable (Int) -> Bool)? = nil) {
+        self.dynamicWindowAuthorizer = dynamicWindowAuthorizer ?? { windowId in
+            AXProbe.isDynamicStandardWindowAuthorized(windowId: windowId)
+        }
+    }
+
+    private func isWindowAllowed(_ windowId: Int, under lease: TaskLease) -> Bool {
+        if lease.allowedWindowIds.contains(windowId) {
+            return true
+        }
+        guard lease.allowDynamicStandardWindows else { return false }
+        return dynamicWindowAuthorizer(windowId)
+    }
 
     /// Install a short-lived task lease and open the dispatch gate for that generation.
     @discardableResult
@@ -100,6 +116,7 @@ public final class CancellationGate: Sendable {
                 allowIsolatedSearchSubmit: lease.allowIsolatedSearchSubmit,
                 allowVisualCrop: lease.allowVisualCrop,
                 requireSideEffectConfirmation: lease.requireSideEffectConfirmation,
+                allowDynamicStandardWindows: lease.allowDynamicStandardWindows,
                 ttlMs: remainingNs / 1_000_000,
                 nowUptimeNs: nowNs
             )
@@ -151,6 +168,7 @@ public final class CancellationGate: Sendable {
                 allowIsolatedSearchSubmit: lease.allowIsolatedSearchSubmit,
                 allowVisualCrop: lease.allowVisualCrop,
                 requireSideEffectConfirmation: lease.requireSideEffectConfirmation,
+                allowDynamicStandardWindows: lease.allowDynamicStandardWindows,
                 ttlMs: ttlMs,
                 nowUptimeNs: nowUptimeNs
             )
@@ -173,7 +191,7 @@ public final class CancellationGate: Sendable {
                 state.activeLease = nil
                 return .failure(.denied)
             }
-            guard lease.allowedWindowIds.contains(windowId) else {
+            guard isWindowAllowed(windowId, under: lease) else {
                 return .failure(.denied)
             }
             return .success(lease)
@@ -232,7 +250,7 @@ public final class CancellationGate: Sendable {
             if state.inFlightStep != nil {
                 return .failure(.busy)
             }
-            if let wid = windowId, !lease.allowedWindowIds.contains(wid) {
+            if let wid = windowId, !isWindowAllowed(wid, under: lease) {
                 return .failure(.denied)
             }
             if requiresWrite && !lease.allowIsolatedWrite {
@@ -348,7 +366,7 @@ public final class DualEscDetector: Sendable {
 /// Strict task-period local voice stop phrase classifier (Appendix B2: 0 missed stop commands, <= 1% false stops on non-command '停').
 public enum LocalStopPhraseMatcher {
     private static let exactCommands: Set<String> = [
-        "停", "停止", "停下", "停一下", "马上停", "立刻停", "别动", "取消", "停停", "停停停"
+        "停", "停止", "停下", "停一下", "马上停", "立刻停", "别动", "取消", "停停", "停停停", "打断", "打断一下"
     ]
 
     /// Non-stop compounds containing '停' that must NOT falsely trip the gate when spoken inside task dictation.

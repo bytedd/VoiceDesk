@@ -5,3 +5,6 @@ build/
 xcuserdata/
 .DS_Store
 evidence/raw_audio/
+LLM_Models/
+services/mlx-voice-brain/.venv/
+services/mlx-voice-brain/__pycache__/

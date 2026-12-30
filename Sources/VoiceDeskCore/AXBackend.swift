@@ -178,6 +178,10 @@ public protocol ExecutionBackend: Sendable {
     // Phase 2 & Phase 3 extensions (default implementations keep existing mock backends source-compatible):
     func scroll(scope: String, direction: ScrollDirection, amount: ScrollAmount, targetHandle: String?) -> Bool
     func clickAtScreenPoint(_ point: CGPoint) -> Bool
+    func clickAtScreenPoint(_ point: CGPoint, clickType: ClickType) -> Bool
+    func press(handle: String, scope: String, clickType: ClickType) -> Bool
+    func setValue(handle: String, scope: String, text: String, replaceExisting: Bool) -> Bool
+    func focusWindow(windowId: Int, pid: pid_t) -> Bool
     func windowFrame(scope: String) -> CGRect?
     func windowOwnerName(scope: String) -> String?
     func windowTitle(scope: String) -> String?
@@ -201,6 +205,22 @@ public extension ExecutionBackend {
     }
 
     func clickAtScreenPoint(_ point: CGPoint) -> Bool {
+        false
+    }
+
+    func clickAtScreenPoint(_ point: CGPoint, clickType: ClickType) -> Bool {
+        clickAtScreenPoint(point)
+    }
+
+    func press(handle: String, scope: String, clickType: ClickType) -> Bool {
+        press(handle: handle, scope: scope)
+    }
+
+    func setValue(handle: String, scope: String, text: String, replaceExisting: Bool) -> Bool {
+        setValue(handle: handle, scope: scope, text: text)
+    }
+
+    func focusWindow(windowId: Int, pid: pid_t) -> Bool {
         false
     }
 
@@ -232,6 +252,7 @@ public final class LiveAXBackend: ExecutionBackend, @unchecked Sendable {
     private let handleLock = NSLock()
     private var handleMaps = HandleMaps()
     private let handleSeqLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private let manualAXEnabledPids = OSAllocatedUnfairLock<Set<pid_t>>(initialState: [])
 
     private let maxNodesPerScan = 1200
     private let maxDepth = 30
@@ -242,12 +263,27 @@ public final class LiveAXBackend: ExecutionBackend, @unchecked Sendable {
         self.eventWatcher = eventWatcher
     }
 
+    /// Enables `AXManualAccessibility` on Chromium/Electron apps (Chrome, VS Code, Feishu, Slack, DSH)
+    /// so web DOM controls become observable in AX scans. Cached per PID to avoid redundant IPC.
+    private func enableManualAccessibilityIfNeeded(pid: pid_t, appElement: AXUIElement) {
+        let shouldSet = manualAXEnabledPids.withLock { pids -> Bool in
+            if pids.contains(pid) { return false }
+            if pids.count > 128 { pids.removeAll(keepingCapacity: true) }
+            pids.insert(pid)
+            return true
+        }
+        if shouldSet {
+            _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
+    }
+
     // MARK: - Window resolution
 
     public func resolveWindowElement(windowId: Int, pid: pid_t) -> AXElementBox? {
         guard AXIsProcessTrusted() else { return nil }
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 1.0)
+        enableManualAccessibilityIfNeeded(pid: pid, appElement: appEl)
         let targetBounds = Self.cgWindowBounds(windowId: windowId)
 
         for attempt in 0..<3 {
@@ -338,6 +374,7 @@ public final class LiveAXBackend: ExecutionBackend, @unchecked Sendable {
 
         let appEl = AXUIElementCreateApplication(rec.ownerPid)
         AXUIElementSetMessagingTimeout(appEl, 0.2)
+        enableManualAccessibilityIfNeeded(pid: rec.ownerPid, appElement: appEl)
         AXUIElementSetMessagingTimeout(startBox.element, 0.2)
 
         if withinHandle == nil {
@@ -411,15 +448,118 @@ public final class LiveAXBackend: ExecutionBackend, @unchecked Sendable {
     }
 
     public func setValue(handle: String, scope: String, text: String) -> Bool {
+        setValue(handle: handle, scope: scope, text: text, replaceExisting: false)
+    }
+
+    public func setValue(handle: String, scope: String, text: String, replaceExisting: Bool) -> Bool {
         guard let box = elementForHandle(handle, scope: scope) else { return false }
         let err = AXUIElementSetAttributeValue(box.element, kAXValueAttribute as CFString, text as CFString)
-        return err == .success
+        if err == .success {
+            return true
+        }
+        // Fallback for Chromium/Electron rich-text or contenteditable inputs when explicit replace/fill is requested:
+        // focus the verified element, select-all + paste via temporary pasteboard, and immediately restore prior clipboard.
+        guard replaceExisting else { return false }
+        _ = AXUIElementSetAttributeValue(box.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        if let frame = verifiedElementCenterInWindow(handle: handle, scope: scope) {
+            _ = clickAtScreenPoint(frame, clickType: .single)
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+        return pasteTextPreservingClipboard(text)
     }
 
     public func press(handle: String, scope: String) -> Bool {
+        press(handle: handle, scope: scope, clickType: .single)
+    }
+
+    public func press(handle: String, scope: String, clickType: ClickType) -> Bool {
         guard let box = elementForHandle(handle, scope: scope) else { return false }
-        guard Self.supportsAction(box.element, kAXPressAction) else { return false }
-        return AXUIElementPerformAction(box.element, kAXPressAction as CFString) == .success
+        if clickType == .single,
+           Self.supportsAction(box.element, kAXPressAction),
+           AXUIElementPerformAction(box.element, kAXPressAction as CFString) == .success {
+            return true
+        }
+        // Verified AX-bounds center click fallback (for Web/Electron controls lacking kAXPressAction, or double/right click).
+        guard let center = verifiedElementCenterInWindow(handle: handle, scope: scope) else {
+            return false
+        }
+        return clickAtScreenPoint(center, clickType: clickType)
+    }
+
+    private func verifiedElementCenterInWindow(handle: String, scope: String) -> CGPoint? {
+        guard let elemRect = elementFrame(handle: handle, scope: scope),
+              elemRect.width >= 2, elemRect.height >= 2,
+              let winRect = windowFrame(scope: scope),
+              winRect.width >= 10, winRect.height >= 10 else {
+            return nil
+        }
+        let center = CGPoint(x: elemRect.midX, y: elemRect.midY)
+        guard winRect.insetBy(dx: -2, dy: -2).contains(center) else {
+            return nil
+        }
+        return center
+    }
+
+    private func pasteTextPreservingClipboard(_ text: String) -> Bool {
+        let pb = NSPasteboard.general
+        let savedString = pb.string(forType: .string)
+        let savedChangeCount = pb.changeCount
+        pb.clearContents()
+        guard pb.setString(text, forType: .string) else { return false }
+        let ourChangeCount = pb.changeCount
+
+        guard let src = CGEventSource(stateID: .hidSystemState) else {
+            if let savedString {
+                pb.clearContents()
+                pb.setString(savedString, forType: .string)
+            }
+            return false
+        }
+        // Keycode 0 = 'A', Keycode 9 = 'V' on macOS ANSI layout.
+        let sendCmdKey: (CGKeyCode) -> Void = { keyCode in
+            if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+               let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) {
+                down.flags = .maskCommand
+                up.flags = .maskCommand
+                down.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataMagic)
+                up.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataMagic)
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
+        }
+        sendCmdKey(0) // Cmd+A
+        Thread.sleep(forTimeInterval: 0.025)
+        sendCmdKey(9) // Cmd+V
+        Thread.sleep(forTimeInterval: 0.055)
+
+        if pb.changeCount == ourChangeCount {
+            pb.clearContents()
+            if let savedString, savedChangeCount != 0 {
+                pb.setString(savedString, forType: .string)
+            }
+        }
+        return true
+    }
+
+    /// Brings an authorized application window to the front and raises it via Accessibility.
+    public func focusWindow(windowId: Int, pid: pid_t) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+            return false
+        }
+        _ = app.activate(options: [.activateAllWindows])
+        if let axWin = resolveWindowElement(windowId: windowId, pid: pid)?.element {
+            _ = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+            _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ 180_000_000
+        while DispatchTime.now().uptimeNanoseconds < deadline {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.015)
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
     }
 
     /// Phase 2 scroll: posts bounded synthetic `CGEvent` scroll wheel events at the authorized region center.
@@ -465,21 +605,60 @@ public final class LiveAXBackend: ExecutionBackend, @unchecked Sendable {
         return true
     }
 
-    /// Phase 3 verified `vref` click: posts a single left-click at Quartz global logical coordinates.
+    /// Phase 3 verified `vref` / AX-bounds click: posts a single/double/right click at Quartz global logical coordinates.
     public func clickAtScreenPoint(_ point: CGPoint) -> Bool {
+        clickAtScreenPoint(point, clickType: .single)
+    }
+
+    public func clickAtScreenPoint(_ point: CGPoint, clickType: ClickType) -> Bool {
         guard let src = CGEventSource(stateID: .hidSystemState),
-              let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left),
-              let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
-              let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else {
+              let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
             return false
         }
         move.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataMagic)
-        down.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataMagic)
-        up.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataMagic)
         move.post(tap: .cghidEventTap)
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
-        return true
+
+        switch clickType {
+        case .single:
+            guard let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+                  let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else {
+                return false
+            }
+            down.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataMagic)
+            up.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataMagic)
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            return true
+
+        case .double:
+            for clickCount in Int64(1)...Int64(2) {
+                guard let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+                      let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else {
+                    return false
+                }
+                down.setIntegerValueField(.mouseEventClickState, value: clickCount)
+                up.setIntegerValueField(.mouseEventClickState, value: clickCount)
+                down.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataMagic)
+                up.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataMagic)
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+                if clickCount == 1 {
+                    Thread.sleep(forTimeInterval: 0.03)
+                }
+            }
+            return true
+
+        case .right:
+            guard let down = CGEvent(mouseEventSource: src, mouseType: .rightMouseDown, mouseCursorPosition: point, mouseButton: .right),
+                  let up = CGEvent(mouseEventSource: src, mouseType: .rightMouseUp, mouseCursorPosition: point, mouseButton: .right) else {
+                return false
+            }
+            down.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataMagic)
+            up.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.userDataMagic)
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            return true
+        }
     }
 
     public func windowFrame(scope: String) -> CGRect? {

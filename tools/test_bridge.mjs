@@ -24,12 +24,18 @@ function createMockCtx() {
   const seenRequestIds = new Set()
   const defaultSelection = { provider: 'deepseek-account', model: 'k3.1-pro', reasoningEffort: 'high' }
   const modelSelections = { s1: null, s2: null }
+  let auxiliaryService = null
+  let auxiliaryAutomatic = undefined
   const sessions = [
     { sessionId: 's1', title: 'Session One', running: false },
     { sessionId: 's2', title: 'Session Two', running: true },
   ]
 
   const ctx = {
+    get(serviceName) {
+      if (serviceName === 'auxiliaryModel') return auxiliaryService
+      return undefined
+    },
     on(event, handler) {
       if (event === 'tools/pre-execute') {
         preExecuteHandlers.push(handler)
@@ -113,13 +119,22 @@ function createMockCtx() {
     modelController: {
       async catalog() {
         return {
+          ...(auxiliaryAutomatic === undefined ? {} : { auxiliaryAutomatic }),
           default: { ...defaultSelection },
           groups: [{
             id: 'deepseek-account',
             name: 'DeepSeek Account',
             models: [
-              { id: 'k3.1-pro', name: 'K3.1 Pro' },
-              { id: 'k3.1-mini', name: 'K3.1 Mini' },
+              {
+                id: 'k3.1-pro',
+                name: 'K3.1 Pro',
+                reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'high' },
+              },
+              {
+                id: 'k3.1-mini',
+                name: 'K3.1 Mini',
+                reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }] },
+              },
             ],
           }],
           failures: [],
@@ -143,6 +158,8 @@ function createMockCtx() {
   return {
     ctx, emit, preExecuteHandlers, eventHandlers, disposeCalls, transcripts, promptCalls, cancelCalls, listCalls, sessions,
     defaultSelection, modelSelections, modelSelectCalls,
+    setAuxiliaryService(svc) { auxiliaryService = svc },
+    setAuxiliaryAutomatic(auto) { auxiliaryAutomatic = auto },
   }
 }
 
@@ -345,7 +362,95 @@ async function main() {
     assert.equal(invalidModel.ok, false)
     assert.equal(invalidModel.code, 'MODEL_UNAVAILABLE')
     assert.equal(state.modelSelectCalls.length, 2)
-    console.log('PASS 8A: model catalog, session-local switch and dynamic default restoration work')
+    assert.equal(initialModel.auxiliary, null)
+
+    // 8A-2. Auxiliary model priority: explicit auxiliary config, automatic candidate, and fallback to default primary.
+    const restoredNoAux = await request(sockPath, { op: 'restore_default_model', preferAuxiliary: true })
+    assert.equal(restoredNoAux.ok, true)
+    assert.equal(restoredNoAux.auxiliary, null)
+    assert.deepEqual(restoredNoAux.selected, state.defaultSelection)
+
+    state.setAuxiliaryService({
+      config: {
+        model: { get: () => ({ provider: 'deepseek-account', model: 'k3.1-mini' }) },
+        reasoningEffort: { get: () => 'medium' },
+      },
+    })
+    const withExplicitAux = await request(sockPath, { op: 'get_model_state' })
+    assert.equal(withExplicitAux.ok, true)
+    assert.deepEqual(withExplicitAux.auxiliary, { provider: 'deepseek-account', model: 'k3.1-mini', reasoningEffort: 'medium' })
+
+    const restoredPreferAux = await request(sockPath, { op: 'restore_default_model', preferAuxiliary: true })
+    assert.equal(restoredPreferAux.ok, true)
+    assert.deepEqual(restoredPreferAux.selected, { provider: 'deepseek-account', model: 'k3.1-mini', reasoningEffort: 'medium' })
+
+    const restoredPrimaryOnly = await request(sockPath, { op: 'restore_default_model' })
+    assert.equal(restoredPrimaryOnly.ok, true)
+    assert.deepEqual(restoredPrimaryOnly.selected, state.defaultSelection)
+
+    // Unsupported reasoningEffort on auxiliary model is stripped cleanly instead of failing.
+    state.setAuxiliaryService({
+      config: {
+        model: { get: () => ({ provider: 'deepseek-account', model: 'k3.1-mini' }) },
+        reasoningEffort: { get: () => 'ultra-unsupported' },
+      },
+    })
+    const withStrippedEffort = await request(sockPath, { op: 'get_model_state' })
+    assert.deepEqual(withStrippedEffort.auxiliary, { provider: 'deepseek-account', model: 'k3.1-mini' })
+
+    // Automatic auxiliary mode uses catalog.auxiliaryAutomatic when available, or returns null on 'primary'.
+    state.setAuxiliaryService({
+      config: {
+        model: { get: () => 'automatic' },
+        reasoningEffort: { get: () => undefined },
+      },
+    })
+    state.setAuxiliaryAutomatic({ provider: 'deepseek-account', model: 'k3.1-mini' })
+    const withAutoAux = await request(sockPath, { op: 'get_model_state' })
+    assert.deepEqual(withAutoAux.auxiliary, { provider: 'deepseek-account', model: 'k3.1-mini' })
+
+    state.setAuxiliaryAutomatic('primary')
+    const withAutoPrimary = await request(sockPath, { op: 'get_model_state' })
+    assert.equal(withAutoPrimary.auxiliary, null)
+
+    // Unlisted explicit auxiliary model degrades to null (fallback to default primary).
+    state.setAuxiliaryService({
+      config: {
+        model: { get: () => ({ provider: 'deepseek-account', model: 'removed-model' }) },
+        reasoningEffort: { get: () => 'low' },
+      },
+    })
+    const withUnlistedAux = await request(sockPath, { op: 'get_model_state' })
+    assert.equal(withUnlistedAux.auxiliary, null)
+
+    // Per-plugin slot preferences (auxiliary-model-voicedesk-voice): primary, explicit override, and effort override.
+    state.setAuxiliaryService({
+      config: {
+        model: { get: () => ({ provider: 'deepseek-account', model: 'k3.1-mini' }) },
+        reasoningEffort: { get: () => 'medium' },
+      },
+      preferences: new Map([
+        ['voicedesk-voice', () => ({ model: 'primary', reasoningEffort: undefined })],
+      ]),
+    })
+    const withSlotPrimary = await request(sockPath, { op: 'get_model_state' })
+    assert.equal(withSlotPrimary.auxiliary, null)
+
+    state.setAuxiliaryService({
+      config: {
+        model: { get: () => 'automatic' },
+        reasoningEffort: { get: () => undefined },
+      },
+      preferences: new Map([
+        ['voicedesk-voice', () => ({ model: { provider: 'deepseek-account', model: 'k3.1-mini' }, reasoningEffort: 'low' })],
+      ]),
+    })
+    const withSlotExplicit = await request(sockPath, { op: 'get_model_state' })
+    assert.deepEqual(withSlotExplicit.auxiliary, { provider: 'deepseek-account', model: 'k3.1-mini', reasoningEffort: 'low' })
+
+    state.setAuxiliaryService(null)
+    state.setAuxiliaryAutomatic(undefined)
+    console.log('PASS 8A: model catalog, auxiliary model resolution, session-local switch and default restoration work')
 
     // 8B. Passive session state and steer-mode prompts target one explicit Session without cancelling others.
     const busyState = await request(sockPath, { op: 'get_session_state', sessionId: 's1' })

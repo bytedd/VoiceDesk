@@ -39,11 +39,178 @@ public struct BridgeSessionItem: Sendable, Equatable {
     public let sessionId: String
     public let title: String?
     public let running: Bool
+    public let updatedAt: UInt64?
 
-    public init(sessionId: String, title: String?, running: Bool) {
+    public init(sessionId: String, title: String?, running: Bool, updatedAt: UInt64? = nil) {
         self.sessionId = sessionId
         self.title = title
         self.running = running
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Rolling reuse policy for VoiceDesk's dedicated computer-level voice assistant sessions.
+/// Keeps multi-turn voice follow-ups coherent within an active window, and automatically rotates
+/// to a clean dedicated DSH session after idle timeout, calendar day rollover, or turn cap.
+public struct DedicatedVoiceSessionPolicy: Sendable, Equatable {
+    public static let titlePrefix = "[VoiceDesk] 语音助手"
+    public static let legacyTitle = "[VoiceDesk] 实时语音助手"
+
+    public static let `default` = DedicatedVoiceSessionPolicy(
+        maxIdleSeconds: 30 * 60,
+        maxTurnsPerSession: 20,
+        rotateAcrossCalendarDay: true
+    )
+
+    public let maxIdleSeconds: TimeInterval
+    public let maxTurnsPerSession: Int
+    public let rotateAcrossCalendarDay: Bool
+
+    public init(
+        maxIdleSeconds: TimeInterval = 30 * 60,
+        maxTurnsPerSession: Int = 20,
+        rotateAcrossCalendarDay: Bool = true
+    ) {
+        self.maxIdleSeconds = max(60, maxIdleSeconds)
+        self.maxTurnsPerSession = max(1, maxTurnsPerSession)
+        self.rotateAcrossCalendarDay = rotateAcrossCalendarDay
+    }
+
+    public static func isDedicatedTitle(_ title: String?) -> Bool {
+        guard let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return false
+        }
+        return trimmed.hasPrefix(titlePrefix) || trimmed == legacyTitle
+    }
+
+    public func makeRollingTitle(at date: Date = Date(), calendar: Calendar = .current) -> String {
+        let comps = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        let hour = comps.hour ?? 0
+        let minute = comps.minute ?? 0
+        return String(format: "%@ · %02d-%02d %02d:%02d", Self.titlePrefix, month, day, hour, minute)
+    }
+
+    /// Picks the freshest reusable dedicated VoiceDesk session from DSH's session list, or `nil`
+    /// if none exist or the newest one has expired past `maxIdleSeconds` / previous calendar day.
+    public func pickReusableSession(
+        from items: [BridgeSessionItem],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> BridgeSessionItem? {
+        let dedicated = items.filter { Self.isDedicatedTitle($0.title) }
+        guard !dedicated.isEmpty else { return nil }
+
+        let newest = dedicated.max { lhs, rhs in
+            let l = lhs.updatedAt ?? 0
+            let r = rhs.updatedAt ?? 0
+            if l != r { return l < r }
+            if lhs.running != rhs.running { return !lhs.running && rhs.running }
+            return false
+        }
+        guard let candidate = newest else { return nil }
+        if candidate.running { return candidate }
+        guard let updatedAtMs = candidate.updatedAt else { return nil }
+
+        let updatedDate = Date(timeIntervalSince1970: TimeInterval(updatedAtMs) / 1000.0)
+        if rotateAcrossCalendarDay && !calendar.isDate(updatedDate, inSameDayAs: now) {
+            return nil
+        }
+        let idle = now.timeIntervalSince(updatedDate)
+        if idle >= maxIdleSeconds {
+            return nil
+        }
+        return candidate
+    }
+}
+
+/// Tracks the currently pinned dedicated VoiceDesk session's turn count and recency so VoiceDesk
+/// can automatically roll over to a fresh DSH session without polluting coding sessions.
+public struct DedicatedVoiceSessionTracker: Sendable, Equatable {
+    public private(set) var sessionId: String?
+    public private(set) var turnCount: Int
+    public private(set) var lastActivityAt: Date?
+
+    public init(sessionId: String? = nil, turnCount: Int = 0, lastActivityAt: Date? = nil) {
+        self.sessionId = sessionId
+        self.turnCount = max(0, turnCount)
+        self.lastActivityAt = lastActivityAt
+    }
+
+    public var hasPinnedSession: Bool {
+        guard let sid = sessionId else { return false }
+        return !sid.isEmpty
+    }
+
+    /// Returns `true` when there is either no pinned session yet or the pinned session has reached
+    /// its rolling rotation threshold (turn cap, idle timeout, or calendar day rollover).
+    public func shouldRotate(
+        now: Date = Date(),
+        policy: DedicatedVoiceSessionPolicy = .default,
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard hasPinnedSession else { return true }
+        return needsForcedRotation(now: now, policy: policy, calendar: calendar)
+    }
+
+    /// Returns `true` only when an already-pinned dedicated session has exceeded its turn cap,
+    /// idle timeout, or calendar day and must force-create a brand-new session rather than reusing.
+    /// On cold start (`sessionId == nil`), returns `false` so `resolveRollingDedicatedVoiceSession`
+    /// can inspect DSH's session list and reuse a recent (<30 min, same-day) dedicated voice session.
+    public func needsForcedRotation(
+        now: Date = Date(),
+        policy: DedicatedVoiceSessionPolicy = .default,
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard hasPinnedSession else { return false }
+        if turnCount >= policy.maxTurnsPerSession {
+            return true
+        }
+        if let last = lastActivityAt {
+            if policy.rotateAcrossCalendarDay && !calendar.isDate(last, inSameDayAs: now) {
+                return true
+            }
+            if now.timeIntervalSince(last) >= policy.maxIdleSeconds {
+                return true
+            }
+        }
+        return false
+    }
+
+    public mutating func bind(sessionId: String, now: Date = Date(), resetTurns: Bool = false) {
+        let changed = (self.sessionId != sessionId)
+        self.sessionId = sessionId
+        if resetTurns || changed {
+            self.turnCount = 0
+        }
+        self.lastActivityAt = now
+    }
+
+    public mutating func recordTurn(sessionId: String, now: Date = Date()) {
+        if self.sessionId != sessionId {
+            self.sessionId = sessionId
+            self.turnCount = 1
+        } else {
+            self.turnCount += 1
+        }
+        self.lastActivityAt = now
+    }
+
+    public mutating func clear() {
+        self.sessionId = nil
+        self.turnCount = 0
+        self.lastActivityAt = nil
+    }
+}
+
+public struct DedicatedVoiceSessionResolution: Sendable, Equatable {
+    public let sessionId: String
+    public let createdNew: Bool
+
+    public init(sessionId: String, createdNew: Bool) {
+        self.sessionId = sessionId
+        self.createdNew = createdNew
     }
 }
 
@@ -96,6 +263,7 @@ public struct HostBridgeModelState: Sendable, Equatable {
     public var sessionId: String
     public var current: BridgeModelSelection
     public var defaultSelection: BridgeModelSelection
+    public var auxiliarySelection: BridgeModelSelection?
     public let providers: [BridgeModelProvider]
     public let failures: [String]
 
@@ -103,14 +271,52 @@ public struct HostBridgeModelState: Sendable, Equatable {
         sessionId: String,
         current: BridgeModelSelection,
         defaultSelection: BridgeModelSelection,
+        auxiliarySelection: BridgeModelSelection? = nil,
         providers: [BridgeModelProvider],
         failures: [String]
     ) {
         self.sessionId = sessionId
         self.current = current
         self.defaultSelection = defaultSelection
+        self.auxiliarySelection = auxiliarySelection
         self.providers = providers
         self.failures = failures
+    }
+
+    /// Preferred model for VoiceDesk's DSH voice pipeline:
+    /// prioritizes DSH's configured auxiliary model when available, and falls back to DSH's default primary model.
+    public var preferredVoiceModel: BridgeModelSelection {
+        auxiliarySelection ?? defaultSelection
+    }
+
+    /// Returns the preferred DSH voice model when the session is not already using it:
+    /// uses DSH's auxiliary model if configured and available, otherwise falls back to DSH's default primary model.
+    public func recommendedFastVoiceModel() -> BridgeModelSelection? {
+        let target = preferredVoiceModel
+        return target == current ? nil : target
+    }
+
+    /// Selects the best healthy alternate model from a provider NOT in `avoidingProviders`
+    /// when the current provider hits HTTP 429 rate limits (preferring DSH's default primary model first,
+    /// then fast `flash`/`mini`/`lite` models).
+    public func nextFallbackModel(avoidingProviders: Set<String>) -> BridgeModelSelection? {
+        let excluded = avoidingProviders.union([current.provider])
+        if !excluded.contains(defaultSelection.provider) {
+            return defaultSelection
+        }
+        let candidates = providers
+            .filter { !excluded.contains($0.id) }
+            .flatMap(\.models)
+        guard !candidates.isEmpty else { return nil }
+        let isFastCandidate: (BridgeModelItem) -> Bool = { item in
+            let hay = (item.model + " " + item.name).lowercased()
+            return hay.contains("flash") || hay.contains("mini") || hay.contains("haiku") || hay.contains("lite")
+        }
+        if let fast = candidates.first(where: isFastCandidate) {
+            return BridgeModelSelection(provider: fast.provider, model: fast.model, reasoningEffort: "low")
+        }
+        let first = candidates[0]
+        return BridgeModelSelection(provider: first.provider, model: first.model, reasoningEffort: "low")
     }
 }
 
@@ -118,6 +324,19 @@ public struct HostBridgeModelSelectionResult: Sendable, Equatable {
     public let sessionId: String
     public let selected: BridgeModelSelection
     public let defaultSelection: BridgeModelSelection
+    public let auxiliarySelection: BridgeModelSelection?
+
+    public init(
+        sessionId: String,
+        selected: BridgeModelSelection,
+        defaultSelection: BridgeModelSelection,
+        auxiliarySelection: BridgeModelSelection? = nil
+    ) {
+        self.sessionId = sessionId
+        self.selected = selected
+        self.defaultSelection = defaultSelection
+        self.auxiliarySelection = auxiliarySelection
+    }
 }
 
 public struct BridgeAssistantReply: Sendable, Equatable {
@@ -170,11 +389,14 @@ public enum HostBridgeStreamEvent: Sendable, Equatable {
     case assistantDelta(sessionId: String, seq: Int, delta: String, text: String)
     case assistantDone(sessionId: String, seq: Int, text: String)
     case sessionSwitched(sessionId: String)
+    case turnError(sessionId: String, code: String?, message: String)
 }
 
 /// Owner-only Unix-socket client for `@voicedesk/dsh-bridge` (JSON lines over 0600 socket).
 /// Maintains a persistent connection with 4KB buffered framing and transparent single-retry auto-reconnect.
 public final class HostBridgeClient: @unchecked Sendable {
+    public static let dedicatedVoiceSessionTitle = DedicatedVoiceSessionPolicy.titlePrefix
+
     private let socketPath: String
     private let timeoutSec: Int32
     private let lock = NSLock()
@@ -204,10 +426,19 @@ public final class HostBridgeClient: @unchecked Sendable {
         var items: [BridgeSessionItem] = []
         for entry in arr {
             guard let dict = entry.objectValue, let sid = dict["sessionId"]?.stringValue else { continue }
+            let updatedAt: UInt64?
+            if let intVal = dict["updatedAt"]?.intValue, intVal >= 0 {
+                updatedAt = UInt64(intVal)
+            } else if case .double(let dblVal)? = dict["updatedAt"], dblVal >= 0, dblVal.isFinite {
+                updatedAt = UInt64(dblVal)
+            } else {
+                updatedAt = nil
+            }
             items.append(BridgeSessionItem(
                 sessionId: sid,
                 title: dict["title"]?.stringValue,
-                running: dict["running"]?.boolValue ?? false
+                running: dict["running"]?.boolValue ?? false,
+                updatedAt: updatedAt
             ))
         }
         return items
@@ -220,6 +451,41 @@ public final class HostBridgeClient: @unchecked Sendable {
         let obj = try request(fields, retryable: false)
         guard obj["ok"]?.boolValue == true, let sid = obj["sessionId"]?.stringValue else { throw remoteError(obj) }
         return sid
+    }
+
+    /// Resolves a fresh or recently active rolling VoiceDesk voice-assistant session so voice chats
+    /// never interrupt, cancel, or get queued behind heavy background coding tasks in other DSH tabs.
+    public func resolveRollingDedicatedVoiceSession(
+        cwd: String = NSHomeDirectory(),
+        currentSessionId: String? = nil,
+        forceNew: Bool = false,
+        policy: DedicatedVoiceSessionPolicy = .default,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) throws -> DedicatedVoiceSessionResolution {
+        if forceNew {
+            let created = try createSession(cwd: cwd, title: policy.makeRollingTitle(at: now, calendar: calendar))
+            return DedicatedVoiceSessionResolution(sessionId: created, createdNew: true)
+        }
+        let existing = try listSessions()
+        if let pinned = currentSessionId, !pinned.isEmpty,
+           existing.contains(where: { $0.sessionId == pinned }) {
+            return DedicatedVoiceSessionResolution(sessionId: pinned, createdNew: false)
+        }
+        if let reusable = policy.pickReusableSession(from: existing, now: now, calendar: calendar) {
+            return DedicatedVoiceSessionResolution(sessionId: reusable.sessionId, createdNew: false)
+        }
+        let created = try createSession(cwd: cwd, title: policy.makeRollingTitle(at: now, calendar: calendar))
+        return DedicatedVoiceSessionResolution(sessionId: created, createdNew: true)
+    }
+
+    /// Resolves or creates VoiceDesk's dedicated lightweight voice-assistant session using the default rolling policy.
+    public func ensureDedicatedVoiceSession(
+        cwd: String = NSHomeDirectory(),
+        policy: DedicatedVoiceSessionPolicy = .default,
+        now: Date = Date()
+    ) throws -> String {
+        try resolveRollingDedicatedVoiceSession(cwd: cwd, policy: policy, now: now).sessionId
     }
 
     public func status() throws -> (bridgeReachable: Bool, bindingActive: Bool, authorizedSessionId: String?) {
@@ -288,6 +554,10 @@ public final class HostBridgeClient: @unchecked Sendable {
         case "session_switched":
             guard let sid = obj["sessionId"]?.stringValue else { return nil }
             return .sessionSwitched(sessionId: sid)
+        case "turn_error":
+            guard let sid = obj["sessionId"]?.stringValue,
+                  let msg = obj["message"]?.stringValue else { return nil }
+            return .turnError(sessionId: sid, code: obj["code"]?.stringValue, message: msg)
         default:
             return nil
         }
@@ -296,7 +566,9 @@ public final class HostBridgeClient: @unchecked Sendable {
     public func modelState(sessionId: String? = nil) throws -> HostBridgeModelState {
         var payload: [String: JSONValue] = ["op": .string("get_model_state")]
         if let sessionId, !sessionId.isEmpty { payload["sessionId"] = .string(sessionId) }
-        let obj = try request(payload)
+        // `get_model_state` queries provider catalogs on DSH, which can exceed the 3s fast RPC budget.
+        let obj = try request(payload, timeoutSec: max(timeoutSec, 10))
+        guard obj["ok"]?.boolValue == true else { throw remoteError(obj) }
         return try Self.decodeModelState(obj)
     }
 
@@ -314,16 +586,46 @@ public final class HostBridgeClient: @unchecked Sendable {
         if let effort = selection.reasoningEffort, !effort.isEmpty {
             payload["reasoningEffort"] = .string(effort)
         }
-        let obj = try request(payload)
+        let obj = try request(payload, timeoutSec: max(timeoutSec, 10))
+        guard obj["ok"]?.boolValue == true else { throw remoteError(obj) }
         return try Self.decodeModelSelectionResult(obj)
     }
 
     @discardableResult
-    public func restoreDefaultModel(sessionId: String? = nil) throws -> HostBridgeModelSelectionResult {
+    public func restoreDefaultModel(
+        sessionId: String? = nil,
+        preferAuxiliary: Bool = false
+    ) throws -> HostBridgeModelSelectionResult {
         var payload: [String: JSONValue] = ["op": .string("restore_default_model")]
         if let sessionId, !sessionId.isEmpty { payload["sessionId"] = .string(sessionId) }
-        let obj = try request(payload)
+        if preferAuxiliary { payload["preferAuxiliary"] = .bool(true) }
+        let obj = try request(payload, timeoutSec: max(timeoutSec, 10))
+        guard obj["ok"]?.boolValue == true else { throw remoteError(obj) }
         return try Self.decodeModelSelectionResult(obj)
+    }
+
+    /// Syncs a dedicated VoiceDesk DSH session to DSH's auxiliary model when configured,
+    /// falling back to DSH's default primary model when unset or unavailable.
+    @discardableResult
+    public func applyPreferredVoiceModel(sessionId: String) throws -> HostBridgeModelState {
+        var state = try modelState(sessionId: sessionId)
+        guard let target = state.recommendedFastVoiceModel() else {
+            return state
+        }
+        do {
+            let updated = try selectModel(sessionId: sessionId, selection: target)
+            state.current = updated.selected
+            state.defaultSelection = updated.defaultSelection
+            state.auxiliarySelection = updated.auxiliarySelection
+        } catch {
+            if state.auxiliarySelection != nil, state.current != state.defaultSelection,
+               let fallback = try? restoreDefaultModel(sessionId: sessionId, preferAuxiliary: false) {
+                state.current = fallback.selected
+                state.defaultSelection = fallback.defaultSelection
+                state.auxiliarySelection = fallback.auxiliarySelection
+            }
+        }
+        return state
     }
 
     static func decodeModelState(_ obj: [String: JSONValue]) throws -> HostBridgeModelState {
@@ -333,6 +635,7 @@ public final class HostBridgeClient: @unchecked Sendable {
               let defaultSelection = decodeSelection(obj["default"]?.objectValue) else {
             throw HostBridgeError.invalidResponse("invalid model state reply")
         }
+        let auxiliarySelection = decodeSelection(obj["auxiliary"]?.objectValue)
         let groups = obj["groups"]?.arrayValue ?? []
         let providers = groups.compactMap { entry -> BridgeModelProvider? in
             guard let group = entry.objectValue,
@@ -353,6 +656,7 @@ public final class HostBridgeClient: @unchecked Sendable {
             sessionId: sessionId,
             current: current,
             defaultSelection: defaultSelection,
+            auxiliarySelection: auxiliarySelection,
             providers: providers,
             failures: failures
         )
@@ -365,10 +669,12 @@ public final class HostBridgeClient: @unchecked Sendable {
               let defaultSelection = decodeSelection(obj["default"]?.objectValue) else {
             throw HostBridgeError.invalidResponse("invalid model selection reply")
         }
+        let auxiliarySelection = decodeSelection(obj["auxiliary"]?.objectValue)
         return HostBridgeModelSelectionResult(
             sessionId: sessionId,
             selected: selected,
-            defaultSelection: defaultSelection
+            defaultSelection: defaultSelection,
+            auxiliarySelection: auxiliarySelection
         )
     }
 
@@ -426,9 +732,13 @@ public final class HostBridgeClient: @unchecked Sendable {
         )
     }
 
-    private func request(_ fields: [String: JSONValue], retryable: Bool = true) throws -> [String: JSONValue] {
+    private func request(
+        _ fields: [String: JSONValue],
+        retryable: Bool = true,
+        timeoutSec customTimeoutSec: Int32? = nil
+    ) throws -> [String: JSONValue] {
         let line = try JSONValue.object(fields).encodeString()
-        let responseLine = try sendLine(line, retryable: retryable)
+        let responseLine = try sendLine(line, retryable: retryable, timeoutSec: customTimeoutSec)
         let parsed = try JSONValue.parse(responseLine)
         guard let obj = parsed.objectValue else {
             throw HostBridgeError.invalidResponse("expected JSON object reply")
@@ -494,13 +804,29 @@ public final class HostBridgeClient: @unchecked Sendable {
         }
     }
 
-    private func sendLine(_ line: String, retryable: Bool = true) throws -> String {
+    private func applySocketTimeoutsLocked(_ seconds: Int32) {
+        guard fd >= 0 else { return }
+        var tv = timeval(tv_sec: Int(max(1, seconds)), tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    private func sendLine(_ line: String, retryable: Bool = true, timeoutSec customTimeoutSec: Int32? = nil) throws -> String {
         lock.lock()
         defer { lock.unlock() }
 
+        let effectiveTimeout = customTimeoutSec ?? timeoutSec
         let hadExisting = (fd >= 0)
         if !hadExisting {
             try connectLocked()
+        }
+        if effectiveTimeout != timeoutSec {
+            applySocketTimeoutsLocked(effectiveTimeout)
+        }
+        defer {
+            if fd >= 0 && effectiveTimeout != timeoutSec {
+                applySocketTimeoutsLocked(timeoutSec)
+            }
         }
         do {
             return try sendLineLocked(line)
@@ -519,6 +845,9 @@ public final class HostBridgeClient: @unchecked Sendable {
             }
             guard canRetry else { throw failure.underlying }
             try connectLocked()
+            if effectiveTimeout != timeoutSec {
+                applySocketTimeoutsLocked(effectiveTimeout)
+            }
             do {
                 return try sendLineLocked(line)
             } catch let retryFailure as SendLineFailure {

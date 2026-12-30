@@ -109,10 +109,13 @@ public struct AssistantSpeechSegmenter: Sendable, Equatable {
     private var skippingFenceLanguageLine: Bool = false
     private var pendingBuffer: String = ""
     private var totalSpokenChars: Int = 0
+    private var didEmitTruncationCue: Bool = false
+
+    public static let truncationCue = "其余内容请看屏幕。"
 
     public init(
         softSplitMinLength: Int = 18,
-        maxSpokenCharactersPerTurn: Int = 420
+        maxSpokenCharactersPerTurn: Int = 90
     ) {
         self.softSplitMinLength = softSplitMinLength
         self.maxSpokenCharactersPerTurn = maxSpokenCharactersPerTurn
@@ -126,6 +129,7 @@ public struct AssistantSpeechSegmenter: Sendable, Equatable {
         skippingFenceLanguageLine = false
         pendingBuffer = ""
         totalSpokenChars = 0
+        didEmitTruncationCue = false
     }
 
     /// Consumes the latest accumulated text for reply `seq` and returns any newly ready spoken sentences.
@@ -135,8 +139,13 @@ public struct AssistantSpeechSegmenter: Sendable, Equatable {
             activeSeq = seq
         }
         guard totalSpokenChars < maxSpokenCharactersPerTurn else {
+            let unreadSlice = processedChars < fullText.count ? String(Array(fullText)[processedChars...]) : ""
             processedChars = fullText.count
             pendingBuffer = ""
+            if !didEmitTruncationCue, Self.containsSpeakableWord(AssistantSubtitleFormatter.cleanForSpeech(unreadSlice)) {
+                didEmitTruncationCue = true
+                return [Self.truncationCue]
+            }
             return []
         }
 
@@ -176,37 +185,52 @@ public struct AssistantSpeechSegmenter: Sendable, Equatable {
                 && !Self.hasUnclosedMarkdownLink(pendingBuffer)
 
             if isHardBoundary || isSoftBoundary {
-                if let cleaned = flushPendingIfSpeakable() {
-                    emitted.append(cleaned)
-                    if totalSpokenChars >= maxSpokenCharactersPerTurn {
-                        processedChars = chars.count
-                        pendingBuffer = ""
-                        return emitted
+                let flushed = flushPendingIfSpeakable()
+                if let text = flushed.text {
+                    emitted.append(text)
+                }
+                if totalSpokenChars >= maxSpokenCharactersPerTurn {
+                    let unreadHasSpeakable = flushed.wasTruncated || (
+                        processedChars < chars.count
+                            && Self.containsSpeakableWord(AssistantSubtitleFormatter.cleanForSpeech(String(chars[processedChars...])))
+                    )
+                    processedChars = chars.count
+                    pendingBuffer = ""
+                    if unreadHasSpeakable && !didEmitTruncationCue {
+                        didEmitTruncationCue = true
+                        emitted.append(Self.truncationCue)
                     }
+                    return emitted
                 }
             }
         }
 
         if isFinal {
             fenceTickRun = 0
-            if let cleaned = flushPendingIfSpeakable() {
-                emitted.append(cleaned)
+            let flushed = flushPendingIfSpeakable()
+            if let text = flushed.text {
+                emitted.append(text)
+            }
+            if flushed.wasTruncated && !didEmitTruncationCue {
+                didEmitTruncationCue = true
+                emitted.append(Self.truncationCue)
             }
         }
 
         return emitted
     }
 
-    private mutating func flushPendingIfSpeakable() -> String? {
+    private mutating func flushPendingIfSpeakable() -> (text: String?, wasTruncated: Bool) {
         let raw = pendingBuffer
         pendingBuffer = ""
         let cleaned = AssistantSubtitleFormatter.cleanForSpeech(raw)
-        guard Self.containsSpeakableWord(cleaned) else { return nil }
+        guard Self.containsSpeakableWord(cleaned) else { return (nil, false) }
         let remaining = maxSpokenCharactersPerTurn - totalSpokenChars
-        guard remaining > 0 else { return nil }
-        let clipped = cleaned.count <= remaining ? cleaned : String(cleaned.prefix(remaining))
+        guard remaining > 0 else { return (nil, true) }
+        let wasTruncated = cleaned.count > remaining
+        let clipped = wasTruncated ? String(cleaned.prefix(remaining)) : cleaned
         totalSpokenChars += clipped.count
-        return clipped
+        return (clipped, wasTruncated)
     }
 
     private static func isStrongSentenceEnd(_ ch: Character, nextChar: Character?) -> Bool {
@@ -250,30 +274,119 @@ public struct AssistantSpeechSegmenter: Sendable, Equatable {
     }
 }
 
-/// Filters out microphone transcripts that merely echo what VoiceDesk's own local TTS speaker just said.
+/// Filters out microphone transcripts that merely echo what VoiceDesk's own local TTS speaker just said,
+/// while extracting genuine user barge-in words if the user speaks over ongoing TTS playback.
 public enum AssistantEchoFilter {
+    private static let shortUserAcknowledgments: Set<String> = [
+        "好", "好的", "对", "嗯", "是", "是的", "行", "可以", "继续",
+        "不对", "不是", "不用", "没问题", "可以的", "ok", "yes", "no", "sure"
+    ]
+
     public static func isLikelySelfEcho(recognized: String, recentSpokenText: String) -> Bool {
-        let recNorm = normalize(recognized)
+        extractUserSpeech(recognized: recognized, recentSpokenText: recentSpokenText) == nil
+            && !normalize(recognized).isEmpty
+    }
+
+    /// Returns `nil` if `recognized` is purely echoed TTS playback; otherwise returns the user's non-echo speech.
+    /// - Parameters:
+    ///   - isPostSpeechTail: true when TTS already finished and we are in the post-playback echo tail;
+    ///     protects short user acknowledgments ("好的", "对", "继续") from false suppression.
+    ///   - isSpeakerActivelyPlaying: true when built-in speakers are actively playing TTS right now;
+    ///     blocks tiny 1–3 char misheard homophone partials (e.g. "到我" for "好，我") from self-cancelling the assistant,
+    ///     while still letting explicit stop commands ("停"/"停止"/"别动") pass immediately.
+    public static func extractUserSpeech(
+        recognized: String,
+        recentSpokenText: String,
+        isPostSpeechTail: Bool = false,
+        isSpeakerActivelyPlaying: Bool = false,
+        isHardwareAECActive: Bool = false
+    ) -> String? {
+        let trimmed = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let recNorm = normalize(trimmed)
         let spokenNorm = normalize(recentSpokenText)
-        guard !recNorm.isEmpty, !spokenNorm.isEmpty else { return false }
+        guard !recNorm.isEmpty else { return nil }
+        guard !spokenNorm.isEmpty else { return trimmed }
 
-        // Never suppress an explicit standalone stop command ("停" / "停止" / "别动") unless the TTS literally only spoke that exact token.
-        if LocalStopPhraseMatcher.isStopCommand(recognized), spokenNorm != recNorm {
-            return false
+        // Never suppress an explicit standalone stop command ("停" / "停止" / "别动") unless TTS literally only spoke that exact token.
+        if LocalStopPhraseMatcher.isStopCommand(trimmed), spokenNorm != recNorm {
+            return trimmed
         }
 
-        if spokenNorm.contains(recNorm) {
-            return true
+        // When macOS hardware Voice Processing AEC (`AUVoiceIO`) is active on the unified audio graph,
+        // speaker echo is cancelled at the DSP layer; only filter exact verbatim substring leaks in the recent tail
+        // and NEVER drop short (< 4 char) user barge-in words or apply char-set heuristics!
+        if isHardwareAECActive {
+            let recentTail = spokenNorm.count > 48 ? String(spokenNorm.suffix(48)) : spokenNorm
+            if recNorm.count >= 4 && recentTail.contains(recNorm) {
+                return nil
+            }
+            return trimmed
         }
-        guard recNorm.count >= 4 else { return false }
 
-        // Check character bigram overlap against recent TTS output to handle slight ASR homophone drift on speaker bleed.
-        let recBigrams = bigrams(of: recNorm)
-        let spokenBigrams = bigrams(of: spokenNorm)
-        guard !recBigrams.isEmpty, !spokenBigrams.isEmpty else { return false }
-        let matched = recBigrams.filter { spokenBigrams.contains($0) }.count
-        let ratio = Double(matched) / Double(recBigrams.count)
-        return ratio >= 0.72
+        // Fallback software-only path (non-VPIO virtual audio devices on built-in speakers):
+        // ignore 1–3 char non-stop partials while speakers are actively playing so homophone bleed
+        // (e.g. "到我" for "好，我") never triggers a false self-barge-in.
+        if isSpeakerActivelyPlaying && recNorm.count < 4 {
+            return nil
+        }
+
+        // After TTS finishes playing, preserve short user acknowledgments unless the assistant literally spoke only that token.
+        if isPostSpeechTail, shortUserAcknowledgments.contains(recNorm), spokenNorm != recNorm {
+            return trimmed
+        }
+
+        // Only compare against the most recent spoken window (<= 96 chars) so long earlier replies
+        // never create a massive vocabulary set that swallows genuine user barge-in speech.
+        let recentWindow = spokenNorm.count > 96 ? String(spokenNorm.suffix(96)) : spokenNorm
+
+        if recentWindow.contains(recNorm) {
+            return nil
+        }
+
+        if recNorm.count >= 4 {
+            let recBigrams = bigrams(of: recNorm)
+            let spokenBigrams = Set(bigrams(of: recentWindow))
+            if !recBigrams.isEmpty, !spokenBigrams.isEmpty {
+                let matched = recBigrams.filter { spokenBigrams.contains($0) }.count
+                let ratio = Double(matched) / Double(recBigrams.count)
+                let threshold = isSpeakerActivelyPlaying ? 0.62 : 0.68
+                if ratio >= threshold {
+                    return nil
+                }
+            }
+        }
+
+        // If the buffer starts with echoed TTS words followed by the user's barge-in words, strip the echoed prefix.
+        let stripped = stripLeadingEchoPrefix(from: trimmed, spokenNorm: recentWindow)
+        let strippedNorm = normalize(stripped)
+        if strippedNorm.isEmpty || recentWindow.contains(strippedNorm) {
+            return nil
+        }
+        return stripped
+    }
+
+    private static func stripLeadingEchoPrefix(from recognized: String, spokenNorm: String) -> String {
+        let chars = Array(recognized)
+        var bestCutCharIndex = 0
+        var prefixNorm = ""
+        for i in 0..<chars.count {
+            let chNorm = normalize(String(chars[i]))
+            if chNorm.isEmpty { continue }
+            prefixNorm += chNorm
+            if prefixNorm.count >= 3 && spokenNorm.contains(prefixNorm) {
+                bestCutCharIndex = i + 1
+            } else if bestCutCharIndex > 0 {
+                break
+            }
+        }
+        guard bestCutCharIndex > 0, bestCutCharIndex < chars.count else {
+            return recognized
+        }
+        let remainder = String(chars[bestCutCharIndex...])
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        return remainder.isEmpty ? recognized : remainder
     }
 
     static func normalize(_ text: String) -> String {

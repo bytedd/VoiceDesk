@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import os
@@ -37,6 +38,7 @@ public final class MCPStdioServer: Sendable {
     private let customBackend: ExecutionBackend?
     private let ocrProvider: (@Sendable (CGImage) throws -> [OCRTextLine])?
     private let windowLookup: (@Sendable (Int) -> (pid: pid_t, box: AXElementBox?)?)?
+    private let appLauncher: (@Sendable (String) -> (launched: Bool, resolvedName: String?, pid: pid_t?, windowAlias: String?))?
     private let writeLock = NSLock()
     private let inFlightRequests = OSAllocatedUnfairLock<[String: @Sendable () -> Void]>(initialState: [:])
     private let selectedScopes = OSAllocatedUnfairLock<[String: (windowId: Int, rev: Int)]>(initialState: [:])
@@ -58,7 +60,8 @@ public final class MCPStdioServer: Sendable {
         backend: ExecutionBackend? = nil,
         confirmationLedger: SideEffectConfirmationLedger? = nil,
         ocrProvider: (@Sendable (CGImage) throws -> [OCRTextLine])? = nil,
-        windowLookup: (@Sendable (Int) -> (pid: pid_t, box: AXElementBox?)?)? = nil
+        windowLookup: (@Sendable (Int) -> (pid: pid_t, box: AXElementBox?)?)? = nil,
+        appLauncher: (@Sendable (String) -> (launched: Bool, resolvedName: String?, pid: pid_t?, windowAlias: String?))? = nil
     ) {
         self.gate = gate
         self.options = options
@@ -72,6 +75,7 @@ public final class MCPStdioServer: Sendable {
         self.customBackend = backend
         self.ocrProvider = ocrProvider
         self.windowLookup = windowLookup
+        self.appLauncher = appLauncher
         self.planExecutor = PlanExecutor(
             gate: gate,
             scopeStore: store,
@@ -418,10 +422,129 @@ public final class MCPStdioServer: Sendable {
                 "access": .string(rec.access.rawValue)
             ]))
 
+        case "focus":
+            let allowedKeys: Set<String> = ["op", "window", "scope"]
+            for k in obj.keys where !allowedKeys.contains(k) {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                    "message": .string("unexpected property '\(k)' in app_control(focus)")
+                ]))
+            }
+            let targetWinId: Int
+            let targetPid: pid_t
+            let targetOwner: String
+            if let scopeId = obj["scope"]?.stringValue, !scopeId.isEmpty {
+                guard let rec = scopeStore.record(scopeId: scopeId) else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.staleScope.rawValue),
+                        "message": .string("Scope '\(scopeId)' expired or unknown")
+                    ]))
+                }
+                guard case .success = gate.authorizeRead(windowId: rec.windowId) else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.denied.rawValue),
+                        "message": .string("Scope window is not authorized by active lease")
+                    ]))
+                }
+                targetWinId = rec.windowId
+                targetPid = rec.ownerPid
+                targetOwner = (customBackend ?? liveBackend).windowOwnerName(scope: scopeId) ?? "App"
+            } else if let winAlias = obj["window"]?.stringValue,
+                      winAlias.hasPrefix("win_"),
+                      let winId = Int(winAlias.dropFirst(4)) {
+                guard case .success = gate.authorizeRead(windowId: winId) else {
+                    return makeMCPToolJSON(isError: true, value: .object([
+                        "code": .string(ExecutionErrorCode.denied.rawValue),
+                        "message": .string("Window '\(winAlias)' is not authorized by active lease")
+                    ]))
+                }
+                if let windowLookup {
+                    guard let found = windowLookup(winId) else {
+                        return makeMCPToolJSON(isError: true, value: .object([
+                            "code": .string(ExecutionErrorCode.notFound.rawValue),
+                            "message": .string("Window '\(winAlias)' not found")
+                        ]))
+                    }
+                    targetWinId = winId
+                    targetPid = found.pid
+                    targetOwner = "App"
+                } else {
+                    guard let summary = AXProbe.listStandardWindows(limit: 200).first(where: { $0.windowId == winId }) else {
+                        return makeMCPToolJSON(isError: true, value: .object([
+                            "code": .string(ExecutionErrorCode.notFound.rawValue),
+                            "message": .string("Window '\(winAlias)' no longer visible")
+                        ]))
+                    }
+                    targetWinId = winId
+                    targetPid = summary.ownerPid
+                    targetOwner = summary.ownerName
+                }
+            } else {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                    "message": .string("app_control(focus) requires 'window' ('win_<id>') or 'scope'")
+                ]))
+            }
+
+            let focused = (customBackend ?? liveBackend).focusWindow(windowId: targetWinId, pid: targetPid)
+            return makeMCPToolJSON(isError: !focused, value: .object([
+                "focused": .bool(focused),
+                "window": .string("win_\(targetWinId)"),
+                "owner": .string(targetOwner),
+                "pid": .int(Int(targetPid))
+            ]))
+
+        case "open_app":
+            let allowedKeys: Set<String> = ["op", "app"]
+            for k in obj.keys where !allowedKeys.contains(k) {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                    "message": .string("unexpected property '\(k)' in app_control(open_app)")
+                ]))
+            }
+            guard let appQuery = obj["app"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !appQuery.isEmpty, appQuery.count <= 120 else {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
+                    "message": .string("app_control(open_app) requires non-empty 'app' name or bundle identifier")
+                ]))
+            }
+            let snap = gate.snapshot()
+            guard snap.isDispatchOpen, snap.activeLeaseTaskId != nil else {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.denied.rawValue),
+                    "message": .string("Active VoiceDesk lease required to launch or activate an app")
+                ]))
+            }
+            if PrivacyGuard.isPrivacyBlockedApp(ownerName: appQuery, windowTitle: nil) {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.denied.rawValue),
+                    "message": .string("Refusing to launch or focus privacy-protected credential app '\(appQuery)'")
+                ]))
+            }
+            let launched = (appLauncher ?? Self.launchOrActivateApplication)(appQuery)
+            guard launched.launched else {
+                return makeMCPToolJSON(isError: true, value: .object([
+                    "code": .string(ExecutionErrorCode.notFound.rawValue),
+                    "message": .string("Could not find or launch macOS application matching '\(appQuery)'")
+                ]))
+            }
+            var payload: [String: JSONValue] = [
+                "opened": .bool(true),
+                "app": .string(launched.resolvedName ?? appQuery)
+            ]
+            if let pid = launched.pid {
+                payload["pid"] = .int(Int(pid))
+            }
+            if let winAlias = launched.windowAlias {
+                payload["window"] = .string(winAlias)
+            }
+            return makeMCPToolJSON(isError: false, value: .object(payload))
+
         default:
             return makeMCPToolJSON(isError: true, value: .object([
                 "code": .string(ExecutionErrorCode.invalidPlan.rawValue),
-                "message": .string("app_control op must be 'list' or 'select'")
+                "message": .string("app_control op must be 'list', 'select', 'focus', or 'open_app'")
             ]))
         }
     }
@@ -784,9 +907,12 @@ public final class MCPStdioServer: Sendable {
 
             let annId = "ann_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
             let overlayRect = OverlayRect(resolvedRect)
+            let winBounds = backendToUse.windowFrame(scope: scope).map { OverlayRect($0) }
             let annotation = ScreenAnnotationState(
                 annotationId: annId,
                 targetFrame: overlayRect,
+                targetWindowId: rec.windowId,
+                targetWindowFrame: winBounds,
                 label: label,
                 style: style,
                 color: color,
@@ -1324,6 +1450,10 @@ public final class MCPStdioServer: Sendable {
             tagged.append((key: "\(base)#\(occ)", item: item))
         }
         return tagged
+    }
+
+    private static func launchOrActivateApplication(matching query: String) -> (launched: Bool, resolvedName: String?, pid: pid_t?, windowAlias: String?) {
+        DynamicAppResolver.launchOrActivateForMCP(matching: query)
     }
 
     private func requestIdKey(_ id: JSONValue) -> String {

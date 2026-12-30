@@ -2,54 +2,16 @@ import AVFoundation
 import Foundation
 import Speech
 import VoiceDeskCore
-
-/// Serializes PCM buffer handoff so a recognition request is never appended to after `endAudio()`.
-private final class ContinuousAudioTapForwarder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    private let onMetrics: @Sendable (Double, TimeInterval) -> Void
-
-    init(onMetrics: @escaping @Sendable (Double, TimeInterval) -> Void) {
-        self.onMetrics = onMetrics
-    }
-
-    func replaceRequest(with next: SFSpeechAudioBufferRecognitionRequest?, endingPrevious: Bool) {
-        lock.lock()
-        let previous = request
-        request = next
-        if endingPrevious, let previous, previous !== next {
-            previous.endAudio()
-        }
-        lock.unlock()
-    }
-
-    func append(_ buffer: AVAudioPCMBuffer) {
-        let frames = Int(buffer.frameLength)
-        let sampleRate = buffer.format.sampleRate
-        guard frames > 0, sampleRate > 0, let channel = buffer.floatChannelData?[0] else { return }
-
-        var sum: Float = 0
-        for index in 0..<frames {
-            let sample = channel[index]
-            sum += sample * sample
-        }
-        let rms = Double(sqrt(sum / Float(frames)))
-        let duration = Double(frames) / sampleRate
-
-        lock.lock()
-        request?.append(buffer)
-        lock.unlock()
-
-        onMetrics(rms, duration)
-    }
-}
+import os
 
 private final class ContinuousUtteranceContext {
     let id = UUID()
+    let startedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     let request: SFSpeechAudioBufferRecognitionRequest
     var task: SFSpeechRecognitionTask?
-    var detector: VoiceEndpointDetector
     var latestText: String = ""
+    var lastTextChangeUptime: TimeInterval = 0
+    var quietSinceTextDuration: TimeInterval = 0
     var isEndpointed: Bool = false
     var isCompleted: Bool = false
     var isSilentRotation: Bool = false
@@ -58,12 +20,17 @@ private final class ContinuousUtteranceContext {
     var didNotifyBargeInSpeech: Bool = false
     var timeoutTask: Task<Void, Never>?
 
-    init(configuration: VoiceEndpointConfiguration) {
+    init(contextualStrings: [String]) {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
+        if !contextualStrings.isEmpty {
+            request.contextualStrings = contextualStrings
+        }
+        if #available(macOS 13.0, *) {
+            request.addsPunctuation = true
+        }
         self.request = request
-        self.detector = VoiceEndpointDetector(configuration: configuration)
     }
 }
 
@@ -79,10 +46,20 @@ enum ContinuousVoiceError: LocalizedError {
     }
 }
 
-/// Persistent microphone capture with hot-swapped streaming recognition requests.
-/// Utterances auto-segment on local energy VAD or native `isFinal`; callbacks stay on MainActor.
+/// Full-duplex continuous speech controller backed by the unified `FullDuplexAudioEngine` (VPIO Hardware AEC)
+/// and real-time `AcousticBargeInVAD`.
+///
+/// Key architectural invariants:
+///   1. Never creates a second `AVAudioEngine` — shares the single VPIO AEC graph with `AssistantVoiceSpeaker`.
+///   2. When hardware VPIO AEC or headphones are active, acoustic VAD stays 100% live during TTS playback
+///      and triggers instant (< 80 ms) barge-in without waiting for ASR text heuristics.
+///   3. Ambient noise or clicks that produce zero words never tear down the warm on-device `SFSpeechRecognizer` task.
 @MainActor
 final class ContinuousVoiceController {
+    private static let logger = Logger(subsystem: "com.voicedesk.skydive-lite", category: "ContinuousVoice")
+
+    let audioEngine: FullDuplexAudioEngine
+
     var onAudioLevel: (Double) -> Void = { _ in }
     var onPartialText: (String) -> Void = { _ in }
     var onSpeechStarted: (_ isBargeIn: Bool) -> Void = { _ in }
@@ -90,106 +67,102 @@ final class ContinuousVoiceController {
     var onUtterance: (_ text: String, _ wasBargeIn: Bool) -> Void = { _, _ in }
     var onStopCommand: () -> Void = {}
     var onFatalError: (String) -> Void = { _ in }
+    var onRouteRestarted: (String) -> Void = { _ in }
+    var onEchoFiltered: (String) -> Void = { _ in }
     var isBargeInContext: () -> Bool = { false }
+    /// Returns true only when active work or a confirmation card exists so idle phrases like "停止监听" are not cut short at partial "停止".
+    var canTriggerImmediateStop: () -> Bool = { true }
     var isAssistantSpeakingContext: () -> Bool = { false }
-    var shouldSuppressEchoText: (String) -> Bool = { _ in false }
+    var filterEchoFromRecognizedText: (String) -> String? = { $0 }
+    var dynamicContextualStringsProvider: () -> [String] = { [] }
 
-    private let configuration: VoiceEndpointConfiguration
+    private var lastContextRotationUptime: TimeInterval = 0
+    private var lastAppliedContextSignature: String = ""
+
+    private let vadConfig: AcousticBargeInConfiguration
+    private var vad: AcousticBargeInVAD
+    private var activeLocaleId: String = "zh-CN"
     private var recognizer: SFSpeechRecognizer?
-    private var audioEngine: AVAudioEngine?
-    private var tapForwarder: ContinuousAudioTapForwarder?
     private var utterances: [UUID: ContinuousUtteranceContext] = [:]
     private var activeUtteranceId: UUID?
+    private var retryRotationTask: Task<Void, Never>?
     private(set) var isRunning: Bool = false
-    private(set) var isEchoCancellationActive: Bool = false
 
     private var idleErrorCount: Int = 0
     private var lastIdleErrorUptime: TimeInterval = 0
 
-    init(configuration: VoiceEndpointConfiguration = VoiceEndpointConfiguration()) {
-        self.configuration = configuration
+    init(
+        audioEngine: FullDuplexAudioEngine,
+        vadConfiguration: AcousticBargeInConfiguration = AcousticBargeInConfiguration()
+    ) {
+        self.audioEngine = audioEngine
+        self.vadConfig = vadConfiguration
+        self.vad = AcousticBargeInVAD(configuration: vadConfiguration)
     }
 
     func start(localeId: String = "zh-CN") throws {
         guard !isRunning else { throw ContinuousVoiceError.alreadyRunning }
+        activeLocaleId = localeId
+        try startAudioPipeline(localeId: localeId)
+    }
+
+    func restartIfRunning(reason: String = "manual") {
+        guard isRunning else { return }
+        Self.logger.notice("Restarting full-duplex voice controller reason=\(reason, privacy: .public)")
+        cancelAllUtterances()
+        vad.resetUtterance()
+        audioEngine.rebuildIfCapturing(reason: reason)
+        guard isRunning, audioEngine.isCaptureActive else { return }
+        installUtterance(endingPreviousAudio: false)
+    }
+
+    private func startAudioPipeline(localeId: String) throws {
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)),
               recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
             throw ContinuousVoiceError.recognizerUnavailable
         }
         self.recognizer = recognizer
+        self.vad.resetAll()
 
-        let engine = AVAudioEngine()
-        let forwarder = ContinuousAudioTapForwarder { [weak self] rms, duration in
-            Task { @MainActor [weak self] in
-                self?.handleAudioMetrics(rms: rms, duration: duration)
-            }
+        audioEngine.onAudioFrame = { [weak self] frame in
+            self?.handleAudioFrame(frame)
         }
-        let inputNode = engine.inputNode
-
-        // Prefer Apple's native hardware-accelerated Voice Processing AEC so TTS playback does not self-trigger the mic.
-        // Fall back gracefully on external/virtual audio devices that reject VoiceProcessingIO.
-        var aecEnabled = false
-        if (try? inputNode.setVoiceProcessingEnabled(true)) != nil {
-            aecEnabled = true
+        audioEngine.onRouteRebuilt = { [weak self] reason in
+            guard let self, self.isRunning else { return }
+            self.cancelAllUtterances()
+            self.vad.resetUtterance()
+            self.installUtterance(endingPreviousAudio: false)
+            self.onRouteRestarted(reason)
         }
-
-        func startEngineWithCurrentNodeConfig() throws {
-            let format = inputNode.outputFormat(forBus: 0)
-            guard format.sampleRate > 0, format.channelCount > 0 else {
-                throw ContinuousVoiceError.recognizerUnavailable
-            }
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { @Sendable buffer, _ in
-                forwarder.append(buffer)
-            }
-            do {
-                engine.prepare()
-                try engine.start()
-            } catch {
-                inputNode.removeTap(onBus: 0)
-                throw error
-            }
+        audioEngine.onCaptureFatalError = { [weak self] message in
+            guard let self else { return }
+            self.isRunning = false
+            self.cancelAllUtterances()
+            self.onFatalError(message)
         }
 
-        do {
-            try startEngineWithCurrentNodeConfig()
-        } catch {
-            if aecEnabled {
-                aecEnabled = false
-                try? inputNode.setVoiceProcessingEnabled(false)
-                try startEngineWithCurrentNodeConfig()
-            } else {
-                throw error
-            }
-        }
-
-        audioEngine = engine
-        tapForwarder = forwarder
+        try audioEngine.startFullDuplexCapture()
         isRunning = true
-        isEchoCancellationActive = aecEnabled
         idleErrorCount = 0
+        retryRotationTask?.cancel()
+        retryRotationTask = nil
+
         installUtterance(endingPreviousAudio: false)
     }
 
     func stop() {
         isRunning = false
-        tapForwarder?.replaceRequest(with: nil, endingPrevious: false)
-        for context in utterances.values {
-            context.isCompleted = true
-            context.timeoutTask?.cancel()
-            context.task?.cancel()
-        }
-        utterances.removeAll()
-        activeUtteranceId = nil
-
-        if let engine = audioEngine {
-            engine.stop()
-            engine.inputNode.removeTap(onBus: 0)
-        }
-        audioEngine = nil
-        tapForwarder = nil
+        retryRotationTask?.cancel()
+        retryRotationTask = nil
+        audioEngine.onAudioFrame = nil
+        audioEngine.onRouteRebuilt = nil
+        audioEngine.onCaptureFatalError = nil
+        cancelAllUtterances()
+        audioEngine.stopCapture()
         recognizer = nil
-        isEchoCancellationActive = false
+        vad.resetAll()
         onAudioLevel(0)
+        Self.logger.notice("Continuous full-duplex controller stopped")
     }
 
     func finishCurrentUtteranceManually() {
@@ -197,15 +170,55 @@ final class ContinuousVoiceController {
         endpointUtterance(context, manual: true)
     }
 
-    /// Discards any in-progress draft utterance while keeping continuous listening hot.
     func discardCurrentUtterance() {
         guard isRunning, let id = activeUtteranceId, let context = utterances[id] else { return }
         discardUtterance(context, startReplacement: true, endPreviousAudio: true)
     }
 
+    /// Rotates an idle recognition request after TTS completes so any subtle residual never pollutes the next turn.
+    func rotateCleanUtteranceIfIdle() {
+        guard isRunning, let id = activeUtteranceId, let context = utterances[id], !context.isEndpointed else { return }
+        let trimmed = context.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || filterEchoFromRecognizedText(trimmed) == nil {
+            discardUtterance(context, startReplacement: true, endPreviousAudio: true)
+        }
+    }
+
+    func refreshContextualHintsIfIdle(contextSignature: String) {
+        guard isRunning,
+              !contextSignature.isEmpty,
+              contextSignature != lastAppliedContextSignature,
+              let id = activeUtteranceId,
+              let context = utterances[id],
+              !context.isEndpointed,
+              !vad.isSpeaking,
+              context.latestText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard (now - lastContextRotationUptime) >= 2.5 else { return }
+        lastContextRotationUptime = now
+        lastAppliedContextSignature = contextSignature
+        discardUtterance(context, startReplacement: true, endPreviousAudio: true)
+    }
+
+    private func cancelAllUtterances() {
+        audioEngine.attachRecognitionRequest(nil, endingPrevious: false)
+        for context in utterances.values {
+            context.isCompleted = true
+            context.timeoutTask?.cancel()
+            context.task?.cancel()
+        }
+        utterances.removeAll()
+        activeUtteranceId = nil
+    }
+
     private func installUtterance(endingPreviousAudio: Bool) {
         guard isRunning, let recognizer else { return }
-        let context = ContinuousUtteranceContext(configuration: configuration)
+        retryRotationTask?.cancel()
+        retryRotationTask = nil
+        let hints = dynamicContextualStringsProvider()
+        let context = ContinuousUtteranceContext(contextualStrings: hints)
         utterances[context.id] = context
         activeUtteranceId = context.id
 
@@ -226,37 +239,80 @@ final class ContinuousVoiceController {
             }
         }
         context.task = task
-        tapForwarder?.replaceRequest(with: context.request, endingPrevious: endingPreviousAudio)
+        audioEngine.attachRecognitionRequest(context.request, endingPrevious: endingPreviousAudio)
         onPartialText("")
     }
 
-    private func handleAudioMetrics(rms: Double, duration: TimeInterval) {
+    private func handleAudioFrame(_ frame: AudioFrameMetrics) {
         guard isRunning, let id = activeUtteranceId, let context = utterances[id], !context.isEndpointed else {
             return
         }
 
-        onAudioLevel(min(1.0, max(0.0, rms * 10.0)))
-        let event = context.detector.process(rms: rms, duration: duration)
+        onAudioLevel(frame.normalizedLevel)
+        let hasText = !context.latestText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let now = ProcessInfo.processInfo.systemUptime
+
+        // True full-duplex acoustic VAD: stays LIVE even while TTS is playing whenever Hardware VPIO AEC or headphones are active!
+        let event = vad.process(frame)
 
         switch event {
-        case .speechStarted:
+        case .speechStarted(let acousticBargeIn):
             idleErrorCount = 0
-            context.isBargeIn = isBargeInContext()
-            // While local TTS is playing out of speakers, wait for confirmed non-echo recognized text before notifying UI.
-            if !isAssistantSpeakingContext() {
-                onSpeechStarted(context.isBargeIn)
+            let isBargeIn = acousticBargeIn || isBargeInContext()
+            context.isBargeIn = isBargeIn
+
+            // Instant (< 80 ms) acoustic barge-in: cut TTS immediately at the audio layer without waiting for ASR text!
+            if isBargeIn && !context.didNotifyBargeInSpeech {
+                let canTriggerAcousticBargeIn = frame.isHardwareAECActive
+                    || frame.isHeadphoneOutput
+                    || !isAssistantSpeakingContext()
+                if canTriggerAcousticBargeIn {
+                    context.didNotifyBargeInSpeech = true
+                    onSpeechStarted(true)
+                    onBargeInSpeech()
+                }
+            } else if !isBargeIn {
+                onSpeechStarted(false)
             }
+
         case .finishRequested:
-            endpointUtterance(context, manual: false)
-            return
+            if hasText {
+                if now - context.lastTextChangeUptime >= 0.40 {
+                    Self.logger.notice("VAD endpointing utterance chars=\(context.latestText.count, privacy: .public)")
+                    endpointUtterance(context, manual: false)
+                    return
+                }
+            } else {
+                // Non-verbal sound with zero recognized words: keep the warm Speech task alive.
+                vad.resetUtterance()
+            }
+
         case .none:
             break
         }
 
-        // Rotate an idle recognition request before Apple's per-task inactivity limit (~1 minute).
-        if !context.detector.hasConfirmedSpeech,
-           context.latestText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           context.detector.elapsedTime >= 25.0 {
+        // Secondary text-driven silence endpointing with snappier 0.42 s pause for crisp short commands ("打开 GitHub").
+        if hasText {
+            let contThreshold = max(vadConfig.continueRMS, vad.noiseFloorRMS * 1.8)
+            if frame.speechBandRMS < contThreshold {
+                context.quietSinceTextDuration += frame.duration
+            } else {
+                context.quietSinceTextDuration = 0
+            }
+            let isShortComplete = Self.isLikelyShortCompleteUtterance(context.latestText)
+            let targetSilence = isShortComplete ? min(vadConfig.silenceTimeout, 0.42) : vadConfig.silenceTimeout
+            let settleWindow = isShortComplete ? 0.32 : 0.50
+            if context.quietSinceTextDuration >= targetSilence
+                && (now - context.lastTextChangeUptime) >= settleWindow {
+                Self.logger.notice("Post-text silence endpointing chars=\(context.latestText.count, privacy: .public) fast=\(isShortComplete, privacy: .public)")
+                endpointUtterance(context, manual: false)
+                return
+            }
+        }
+
+        // Rotate a completely silent idle task every 45s (safely under Apple Speech's 60s task ceiling).
+        let taskAge = now - context.startedUptime
+        if !hasText, !vad.isSpeaking, taskAge >= 45.0 {
             discardUtterance(context, startReplacement: true, endPreviousAudio: true)
         }
     }
@@ -274,48 +330,65 @@ final class ContinuousVoiceController {
             let resolved = SpeechEngine.resolveSelfCorrection(text)
             idleErrorCount = 0
 
-            // Suppress speaker-to-mic bleed if the recognized text matches what local TTS just spoke.
-            if shouldSuppressEchoText(resolved) {
+            guard let userText = filterEchoFromRecognizedText(resolved), !userText.isEmpty else {
+                if !resolved.isEmpty {
+                    onEchoFiltered(resolved)
+                }
                 context.latestText = ""
                 if activeUtteranceId == context.id {
                     onPartialText("")
                 }
+                if isFinal {
+                    discardUtterance(context, startReplacement: true, endPreviousAudio: true)
+                }
                 return
             }
 
-            context.latestText = resolved
+            if context.latestText != userText {
+                context.latestText = userText
+                context.lastTextChangeUptime = ProcessInfo.processInfo.systemUptime
+                context.quietSinceTextDuration = 0
+            }
             if isBargeInContext() {
                 context.isBargeIn = true
             }
 
             if context.isBargeIn, !context.didNotifyBargeInSpeech {
-                context.didNotifyBargeInSpeech = true
-                onSpeechStarted(true)
-                onBargeInSpeech()
+                // With Hardware AEC or headphones, ANY confirmed non-echo word triggers barge-in immediately;
+                // only fallback non-AEC speakers require >= 4 chars or an explicit stop command.
+                let protectedDuplex = audioEngine.isHardwareAECActive || audioEngine.currentRoute.isHeadphoneOutput
+                let cleanLen = userText.trimmingCharacters(in: .whitespacesAndNewlines).count
+                if protectedDuplex || !isAssistantSpeakingContext() || cleanLen >= 4 || LocalStopPhraseMatcher.isStopCommand(userText) {
+                    context.didNotifyBargeInSpeech = true
+                    onSpeechStarted(true)
+                    onBargeInSpeech()
+                }
             }
 
             if !context.isEndpointed {
-                if !context.stopTriggered, LocalStopPhraseMatcher.isStopCommand(resolved) {
+                if !context.stopTriggered,
+                   canTriggerImmediateStop(),
+                   LocalStopPhraseMatcher.isStopCommand(userText) {
                     context.stopTriggered = true
                     discardUtterance(context, startReplacement: true, endPreviousAudio: true)
                     onStopCommand()
                     return
                 }
                 if activeUtteranceId == context.id {
-                    onPartialText(resolved)
+                    onPartialText(userText)
                 }
             }
         }
 
-        if errorDescription != nil {
+        if let errorDescription {
             if context.isEndpointed {
                 completeUtterance(context)
-            } else if context.detector.hasConfirmedSpeech || !context.latestText.isEmpty {
-                // The stream ended with an error, so use the text already recognized rather than losing it.
+            } else if !context.latestText.isEmpty {
                 _ = hasResult
                 installUtterance(endingPreviousAudio: false)
                 completeUtterance(context)
             } else {
+                Self.logger.warning("Idle recognition ended with error: \(errorDescription, privacy: .public)")
                 registerIdleFailureAndRotate(context)
             }
             return
@@ -324,8 +397,7 @@ final class ContinuousVoiceController {
         if isFinal {
             if context.isEndpointed {
                 completeUtterance(context)
-            } else if context.detector.hasConfirmedSpeech || !context.latestText.isEmpty {
-                // Apple Speech naturally finalized this phrase; deliver now and keep listening.
+            } else if !context.latestText.isEmpty {
                 installUtterance(endingPreviousAudio: false)
                 completeUtterance(context)
             } else {
@@ -336,30 +408,40 @@ final class ContinuousVoiceController {
 
     private func registerIdleFailureAndRotate(_ context: ContinuousUtteranceContext) {
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastIdleErrorUptime > 10 { idleErrorCount = 0 }
+        if now - lastIdleErrorUptime > 12 { idleErrorCount = 0 }
         lastIdleErrorUptime = now
         idleErrorCount += 1
 
-        guard idleErrorCount < 6 else {
+        guard idleErrorCount < 10 else {
+            Self.logger.error("Stopping continuous recognition after repeated idle failures")
             onFatalError("本地语音识别连续中断，请检查系统听写状态后重试")
             return
         }
-        discardUtterance(context, startReplacement: true, endPreviousAudio: false)
+        discardUtterance(context, startReplacement: false, endPreviousAudio: false)
+        let delayMs = min(1200, 200 * idleErrorCount)
+        retryRotationTask?.cancel()
+        retryRotationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard let self, !Task.isCancelled, self.isRunning, self.activeUtteranceId == nil else { return }
+            self.installUtterance(endingPreviousAudio: false)
+        }
     }
 
     private func endpointUtterance(_ context: ContinuousUtteranceContext, manual: Bool) {
         guard !context.isEndpointed, !context.isCompleted else { return }
         let trimmed = context.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if manual && !context.detector.hasConfirmedSpeech && trimmed.isEmpty {
+        if trimmed.isEmpty {
+            if !manual { vad.resetUtterance() }
             return
         }
 
         context.isEndpointed = true
+        vad.resetUtterance()
         installUtterance(endingPreviousAudio: true)
 
         context.timeoutTask?.cancel()
         context.timeoutTask = Task { [weak self, weak context] in
-            try? await Task.sleep(for: .seconds(1.8))
+            try? await Task.sleep(for: .milliseconds(300))
             guard let self, let context, !Task.isCancelled else { return }
             self.completeUtterance(context)
         }
@@ -373,9 +455,10 @@ final class ContinuousVoiceController {
         context.task = nil
         utterances.removeValue(forKey: context.id)
 
-        let text = context.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty, !shouldSuppressEchoText(text) {
-            onUtterance(text, context.isBargeIn)
+        let raw = context.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let clean = filterEchoFromRecognizedText(raw), !clean.isEmpty {
+            Self.logger.notice("Utterance finalized chars=\(clean.count, privacy: .public) bargeIn=\(context.isBargeIn, privacy: .public)")
+            onUtterance(clean, context.isBargeIn)
         }
     }
 
@@ -397,5 +480,19 @@ final class ContinuousVoiceController {
         if startReplacement {
             installUtterance(endingPreviousAudio: endPreviousAudio)
         }
+    }
+
+    private static func isLikelyShortCompleteUtterance(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        let count = trimmed.count
+        guard count >= 2, count <= 14 else { return false }
+        let trailingHesitations = [
+            "的", "了", "吗", "呢", "啊", "嗯", "那个", "这个", "然后", "就是",
+            "帮我", "我想", "我要", "请", "把", "给", "和", "跟", "或者", "但是", "如果"
+        ]
+        for tail in trailingHesitations where trimmed.hasSuffix(tail) {
+            return false
+        }
+        return true
     }
 }

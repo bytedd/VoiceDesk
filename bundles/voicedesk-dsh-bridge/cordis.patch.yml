@@ -8,6 +8,8 @@
       config:
         socketPath: '/Users/pony/.dsh/state/voicedesk/bridge.sock'
         allowAllSessions: true
+    - id: auxiliary-model-voicedesk-voice
+      name: '@deepseek-ai/dsh-auxiliary-model/slot'
     - id: skydive-local-mcp
       name: '@deepseek-ai/dsh-mcp-client'
       config:

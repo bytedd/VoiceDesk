@@ -45,6 +45,8 @@ public enum AnnotationColor: String, Sendable, Codable, CaseIterable, Equatable 
 public struct ScreenAnnotationState: Sendable, Codable, Equatable {
     public let annotationId: String
     public let targetFrame: OverlayRect
+    public let targetWindowId: Int?
+    public let targetWindowFrame: OverlayRect?
     public let label: String?
     public let style: AnnotationStyle
     public let color: AnnotationColor
@@ -54,6 +56,8 @@ public struct ScreenAnnotationState: Sendable, Codable, Equatable {
     public init(
         annotationId: String,
         targetFrame: OverlayRect,
+        targetWindowId: Int? = nil,
+        targetWindowFrame: OverlayRect? = nil,
         label: String? = nil,
         style: AnnotationStyle = .arrow,
         color: AnnotationColor = .accent,
@@ -62,6 +66,8 @@ public struct ScreenAnnotationState: Sendable, Codable, Equatable {
     ) {
         self.annotationId = annotationId
         self.targetFrame = targetFrame
+        self.targetWindowId = targetWindowId
+        self.targetWindowFrame = targetWindowFrame
         self.label = label
         self.style = style
         self.color = color
@@ -212,6 +218,8 @@ public struct SideEffectConfirmationRequest: Sendable, Codable, Equatable {
     public let contentPreview: String
     public let consequence: String
     public let targetFrame: OverlayRect?
+    public let targetOwnerPid: Int32?
+    public let targetWindowId: Int?
     public let createdAtUptimeNs: UInt64
     public let expiresAtUptimeNs: UInt64
 
@@ -227,6 +235,8 @@ public struct SideEffectConfirmationRequest: Sendable, Codable, Equatable {
         windowTitle: String? = nil,
         actionTypeLabel: String? = nil,
         targetFrame: OverlayRect? = nil,
+        targetOwnerPid: Int32? = nil,
+        targetWindowId: Int? = nil,
         createdAtUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds,
         ttlMs: UInt64 = 30_000
     ) {
@@ -241,6 +251,8 @@ public struct SideEffectConfirmationRequest: Sendable, Codable, Equatable {
         self.contentPreview = String(contentPreview.prefix(240))
         self.consequence = consequence
         self.targetFrame = targetFrame
+        self.targetOwnerPid = targetOwnerPid
+        self.targetWindowId = targetWindowId
         self.createdAtUptimeNs = createdAtUptimeNs
         self.expiresAtUptimeNs = createdAtUptimeNs &+ (ttlMs &* 1_000_000)
     }
@@ -319,6 +331,8 @@ public final class SideEffectConfirmationLedger: Sendable {
         windowTitle: String? = nil,
         actionTypeLabel: String? = nil,
         targetFrame: OverlayRect? = nil,
+        targetOwnerPid: Int32? = nil,
+        targetWindowId: Int? = nil,
         ttlMs: UInt64 = 30_000,
         nowUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) -> SideEffectConfirmationRequest {
@@ -335,6 +349,8 @@ public final class SideEffectConfirmationLedger: Sendable {
             windowTitle: windowTitle,
             actionTypeLabel: actionTypeLabel,
             targetFrame: targetFrame,
+            targetOwnerPid: targetOwnerPid,
+            targetWindowId: targetWindowId,
             createdAtUptimeNs: nowUptimeNs,
             ttlMs: ttlMs
         )

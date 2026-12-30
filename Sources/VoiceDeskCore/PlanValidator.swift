@@ -44,8 +44,8 @@ public enum ActStep: Sendable, Equatable {
     case findVisual(vref: String)
     case assertUnique
     case doOpen
-    case doClick
-    case doFill(text: String)
+    case doClick(clickType: ClickType)
+    case doFill(text: String, replace: Bool)
     case doScroll(direction: ScrollDirection, amount: ScrollAmount)
     case doSubmit(intent: SubmitIntent)
     case awaitCondition(target: CheckTarget, check: AttributeCheck, timeoutMs: Int)
@@ -259,7 +259,7 @@ public enum PlanValidator {
                     lastActionAXSelector = nil
                 }
 
-            case .doFill(let text):
+            case .doFill(let text, _):
                 if pendingFillNeedsVerify {
                     return .failure(PlanValidationError(
                         stepIndex: stepNo,
@@ -491,21 +491,39 @@ public enum PlanValidator {
                 return .success(.doOpen)
 
             case "click":
-                let allowed: Set<String> = ["op", "action"]
+                let allowed: Set<String> = ["op", "action", "click_type"]
                 for k in obj.keys where !allowed.contains(k) {
                     return .failure(PlanValidationError(stepIndex: stepNo, reason: "unexpected key '\(k)' in do(click)"))
                 }
-                return .success(.doClick)
+                let clickType: ClickType
+                if let rawType = obj["click_type"] {
+                    guard let typeStr = rawType.stringValue, let parsed = ClickType(rawValue: typeStr) else {
+                        return .failure(PlanValidationError(stepIndex: stepNo, reason: "do(click) click_type must be single|double|right"))
+                    }
+                    clickType = parsed
+                } else {
+                    clickType = .single
+                }
+                return .success(.doClick(clickType: clickType))
 
             case "fill":
-                let allowed: Set<String> = ["op", "action", "text"]
+                let allowed: Set<String> = ["op", "action", "text", "replace"]
                 for k in obj.keys where !allowed.contains(k) {
                     return .failure(PlanValidationError(stepIndex: stepNo, reason: "unexpected key '\(k)' in do(fill)"))
                 }
                 guard let text = obj["text"]?.stringValue, !text.isEmpty, text.count <= 2000 else {
                     return .failure(PlanValidationError(stepIndex: stepNo, reason: "do(fill) requires text (1..2000 chars)"))
                 }
-                return .success(.doFill(text: text))
+                let replace: Bool
+                if let rawReplace = obj["replace"] {
+                    guard let flag = rawReplace.boolValue else {
+                        return .failure(PlanValidationError(stepIndex: stepNo, reason: "do(fill) replace must be a boolean"))
+                    }
+                    replace = flag
+                } else {
+                    replace = false
+                }
+                return .success(.doFill(text: text, replace: replace))
 
             case "scroll":
                 let allowed: Set<String> = ["op", "action", "direction", "amount"]

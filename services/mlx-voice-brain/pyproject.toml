@@ -1,0 +1,15 @@
+[project]
+name = "voicedesk-mlx-voice-brain"
+version = "0.1.0"
+description = "Local Apple Silicon MLX Fast Brain (Qwen3.5-4B) + Neural TTS (Qwen3-TTS) service for VoiceDesk"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastapi>=0.115.0",
+    "huggingface-hub>=0.29.0",
+    "mlx-audio>=0.2.0",
+    "mlx-lm>=0.24.0",
+    "mlx-vlm>=0.3.0",
+    "numpy>=1.26.0",
+    "soundfile>=0.12.1",
+    "uvicorn>=0.34.0",
+]

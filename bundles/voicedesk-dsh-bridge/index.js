@@ -21,6 +21,20 @@ import { homedir } from 'node:os'
 export const name = 'voicedesk-dsh-bridge'
 export const inject = ['sessionController', 'modelController', 'llm', 'tools']
 
+const VOICE_AUXILIARY_SLOT_ID = 'voicedesk-voice'
+const VOICE_AUXILIARY_SLOT_LABEL = {
+  zh: 'VoiceDesk 语音链路',
+  en: 'VoiceDesk Voice Pipeline',
+}
+
+let AuxiliaryModel = null
+try {
+  const mod = await import('@deepseek-ai/dsh-auxiliary-model')
+  AuxiliaryModel = mod.AuxiliaryModel || mod.default || null
+} catch {
+  AuxiliaryModel = null
+}
+
 const DEFAULT_TTL_MS = 120000
 const MAX_TTL_MS = 600000
 const MAX_STORED_REPLY_CHARS = 8000
@@ -55,6 +69,38 @@ export function apply(ctx, config = {}) {
   const eventSubscribers = new Set()
   const extraDisposers = []
   const MAX_BUFFER_BYTES = 1024 * 1024
+
+  // Expose a native "模型" preference row under DSH Plugins -> VoiceDesk -> 设置
+  // (defaults to DSH's shared auxiliary model, with option to switch to primary or an explicit model).
+  const voiceSlotSpec = {
+    id: VOICE_AUXILIARY_SLOT_ID,
+    label: VOICE_AUXILIARY_SLOT_LABEL,
+    defaultModel: 'auxiliary',
+    defaultEffort: 'inherit',
+  }
+  if (ctx?.fiber) {
+    try {
+      const bindSlot = AuxiliaryModel?.bindSlot
+        ?? (typeof ctx.get === 'function' ? ctx.get('auxiliaryModel')?.constructor?.bindSlot : null)
+      if (typeof bindSlot === 'function') {
+        bindSlot(ctx, voiceSlotSpec)
+      } else if (typeof ctx.inject === 'function') {
+        const owner = ctx.fiber.entry?.options?.id
+        const descriptor = {
+          ...voiceSlotSpec,
+          settingsNs: `auxiliary-model-${VOICE_AUXILIARY_SLOT_ID}`,
+          ...(owner === undefined ? {} : { rowId: owner }),
+        }
+        ctx.inject(['auxiliaryModel'], (child) => {
+          if (typeof child.auxiliaryModel?.register === 'function') {
+            child.effect(() => child.auxiliaryModel.register(descriptor))
+          }
+        })
+      }
+    } catch {
+      // Non-fatal if auxiliaryModel service is absent or already bound in this context.
+    }
+  }
 
   const touchActiveSession = (sessionId) => {
     if (typeof sessionId === 'string' && sessionId) {
@@ -252,6 +298,22 @@ export function apply(ctx, config = {}) {
       return
     }
 
+    if (event.type === 'turn/end' && event.data?.reason?.kind === 'error') {
+      const errObj = event.data?.reason?.error ?? {}
+      const code = typeof errObj.code === 'string' ? errObj.code : null
+      const message = typeof errObj.message === 'string' && errObj.message.trim()
+        ? errObj.message.trim()
+        : 'DSH turn failed with an unknown error'
+      broadcastEvent({
+        type: 'turn_error',
+        sessionId: sid,
+        code,
+        message: message.slice(0, 400),
+        updatedAt: Date.now(),
+      })
+      return
+    }
+
     if (event.type === 'assistant/message') {
       touchActiveSession(sid)
       const committedText = trimReplyText(extractTextFromBlocks(event.data?.message?.content))
@@ -342,16 +404,100 @@ export function apply(ctx, config = {}) {
     return resolveAutoSessionId(signal)
   }
 
+  function findListedModel(catalog, provider, model) {
+    if (!catalog || typeof provider !== 'string' || typeof model !== 'string') return null
+    const group = catalog.groups?.find(candidate => candidate.id === provider)
+    if (!group) return null
+    return group.models?.find(candidate => candidate.id === model) ?? null
+  }
+
+  function readVolatile(value) {
+    if (value && typeof value === 'object' && typeof value.get === 'function') {
+      return value.get()
+    }
+    return value
+  }
+
+  function resolveAuxiliarySelection(catalog) {
+    const auxiliaryService = typeof ctx.get === 'function' ? ctx.get('auxiliaryModel') : ctx.auxiliaryModel
+    if (!auxiliaryService?.config) return null
+
+    const slotPreference = typeof auxiliaryService.preferences?.get === 'function'
+      ? auxiliaryService.preferences.get(VOICE_AUXILIARY_SLOT_ID)?.()
+      : undefined
+    const source = slotPreference?.model ?? 'auxiliary'
+    const slotEffort = slotPreference?.reasoningEffort
+    const configuredModel = source === 'auxiliary'
+      ? readVolatile(auxiliaryService.config.model)
+      : source
+    const configuredEffort = (source === 'auxiliary' && slotEffort === undefined)
+      ? readVolatile(auxiliaryService.config.reasoningEffort)
+      : slotEffort
+
+    if (configuredModel === 'primary') {
+      // User explicitly pinned VoiceDesk to DSH's primary model in plugin settings.
+      if (typeof configuredEffort === 'string' && configuredEffort.trim() && catalog?.default) {
+        const effort = configuredEffort.trim()
+        const defaultListed = findListedModel(catalog, catalog.default.provider, catalog.default.model)
+        const efforts = defaultListed?.reasoning?.efforts
+        if (!Array.isArray(efforts) || efforts.length === 0 || efforts.some(item => item?.id === effort)) {
+          return {
+            provider: catalog.default.provider,
+            model: catalog.default.model,
+            reasoningEffort: effort,
+          }
+        }
+      }
+      return null
+    }
+
+    let route = null
+    if (configuredModel && typeof configuredModel === 'object'
+      && typeof configuredModel.provider === 'string' && configuredModel.provider.trim()
+      && typeof configuredModel.model === 'string' && configuredModel.model.trim()) {
+      route = {
+        provider: configuredModel.provider.trim(),
+        model: configuredModel.model.trim(),
+      }
+    } else if (configuredModel === 'automatic') {
+      const auto = catalog?.auxiliaryAutomatic
+      if (auto && typeof auto === 'object'
+        && typeof auto.provider === 'string' && auto.provider.trim()
+        && typeof auto.model === 'string' && auto.model.trim()) {
+        route = {
+          provider: auto.provider.trim(),
+          model: auto.model.trim(),
+        }
+      }
+    }
+
+    if (!route) return null
+    const listed = findListedModel(catalog, route.provider, route.model)
+    if (!listed) return null
+
+    const result = { provider: route.provider, model: route.model }
+    if (typeof configuredEffort === 'string' && configuredEffort.trim()) {
+      const effort = configuredEffort.trim()
+      const efforts = listed.reasoning?.efforts
+      if (!Array.isArray(efforts) || efforts.length === 0 || efforts.some(item => item?.id === effort)) {
+        result.reasoningEffort = effort
+      }
+    }
+    return result
+  }
+
   async function readModelState(sessionId, signal) {
     const [catalog, projection] = await Promise.all([
       ctx.modelController.catalog(),
       ctx.sessionController.projections({ sessionId }, signal),
     ])
     const recorded = projection?.values?.modelSelection?.next
+    const auxiliary = resolveAuxiliarySelection(catalog)
     return {
       sessionId,
       current: { ...(recorded ?? catalog.default) },
       default: { ...catalog.default },
+      auxiliary,
       groups: catalog.groups,
       failures: catalog.failures,
     }
@@ -490,19 +636,30 @@ export function apply(ctx, config = {}) {
           }
           const targetSessionId = await resolveModelSessionId(req, ac.signal)
           const catalog = await ctx.modelController.catalog()
+          const auxiliary = resolveAuxiliarySelection(catalog)
           const selected = await applyModelSelection(targetSessionId, {
             provider: req.provider.trim(),
             model: req.model.trim(),
             ...(req.reasoningEffort === undefined ? {} : { reasoningEffort: req.reasoningEffort.trim() }),
           }, catalog)
-          reply({ ok: true, sessionId: targetSessionId, selected, default: { ...catalog.default } })
+          reply({ ok: true, sessionId: targetSessionId, selected, default: { ...catalog.default }, auxiliary })
           break
         }
         case 'restore_default_model': {
           const targetSessionId = await resolveModelSessionId(req, ac.signal)
           const catalog = await ctx.modelController.catalog()
-          const selected = await applyModelSelection(targetSessionId, catalog.default, catalog)
-          reply({ ok: true, sessionId: targetSessionId, selected, default: { ...catalog.default } })
+          const auxiliary = resolveAuxiliarySelection(catalog)
+          let selected
+          if (req.preferAuxiliary === true && auxiliary) {
+            try {
+              selected = await applyModelSelection(targetSessionId, auxiliary, catalog)
+            } catch {
+              selected = await applyModelSelection(targetSessionId, catalog.default, catalog)
+            }
+          } else {
+            selected = await applyModelSelection(targetSessionId, catalog.default, catalog)
+          }
+          reply({ ok: true, sessionId: targetSessionId, selected, default: { ...catalog.default }, auxiliary })
           break
         }
         case 'bind_and_prompt': {

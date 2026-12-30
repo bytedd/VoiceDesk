@@ -66,6 +66,13 @@ public enum SubmitIntent: String, Sendable, Codable, CaseIterable, Equatable {
     }
 }
 
+/// Supported `do(click)` types (single / double / right click on verified AX or visual handles).
+public enum ClickType: String, Sendable, Codable, CaseIterable, Equatable {
+    case single
+    case double
+    case right
+}
+
 /// Supported `do(scroll)` directions (Phase 2).
 public enum ScrollDirection: String, Sendable, Codable, CaseIterable, Equatable {
     case up
@@ -203,9 +210,11 @@ public enum ProtocolSchema {
     /// Complete v0.5 JSON schema (all 4 tools; `inspect_region` registered only in Phase 3 or when `includeVisualInspect` is true).
     public static let verbatimV05AllToolsJSON = #"""
 [
-  {"name":"app_control","description":"列出已授权窗口，或选择一个任务窗口（Phase 2 支持区分只读来源窗口与写入目标窗口）。","inputSchema":{"type":"object","oneOf":[
+  {"name":"app_control","description":"列出已授权窗口、选择任务窗口、将授权窗口置顶聚焦，或打开指定应用。","inputSchema":{"type":"object","oneOf":[
     {"type":"object","properties":{"op":{"const":"list"}},"required":["op"],"additionalProperties":false},
-    {"type":"object","properties":{"op":{"const":"select"},"window":{"type":"string","minLength":1,"maxLength":64},"access":{"enum":["read","write"],"default":"write"}},"required":["op","window"],"additionalProperties":false}
+    {"type":"object","properties":{"op":{"const":"select"},"window":{"type":"string","minLength":1,"maxLength":64},"access":{"enum":["read","write"],"default":"write"}},"required":["op","window"],"additionalProperties":false},
+    {"type":"object","properties":{"op":{"const":"focus"},"window":{"type":"string","minLength":1,"maxLength":64},"scope":{"type":"string","minLength":1,"maxLength":64}},"required":["op"],"additionalProperties":false},
+    {"type":"object","properties":{"op":{"const":"open_app"},"app":{"type":"string","minLength":1,"maxLength":120}},"required":["op","app"],"additionalProperties":false}
   ]}},
   {"name":"observe","description":"查询任务相关控件；提供基线版本时优先返回变化。","inputSchema":{"type":"object","properties":{"scope":{"type":"string","minLength":1,"maxLength":64},"query":{"type":"string","minLength":1,"maxLength":100},"since":{"type":"integer","minimum":1}},"required":["scope","query"],"additionalProperties":false}},
   {"name":"act","description":"按可观测属性定位并执行验证。高危动作由本地独立弹窗确认，不接受裸按键或盲坐标，异常即停。","inputSchema":{"type":"object",
@@ -222,8 +231,8 @@ public enum ProtocolSchema {
       {"type":"object","properties":{"op":{"const":"find_visual"},"vref":{"type":"string","minLength":1,"maxLength":64}},"required":["op","vref"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"const":"assert_unique"}},"required":["op"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"open"}},"required":["op","action"],"additionalProperties":false},
-      {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"click"}},"required":["op","action"],"additionalProperties":false},
-      {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"fill"},"text":{"type":"string","minLength":1,"maxLength":2000}},"required":["op","action","text"],"additionalProperties":false},
+      {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"click"},"click_type":{"enum":["single","double","right"],"default":"single"}},"required":["op","action"],"additionalProperties":false},
+      {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"fill"},"text":{"type":"string","minLength":1,"maxLength":2000},"replace":{"type":"boolean","default":false}},"required":["op","action","text"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"scroll"},"direction":{"enum":["up","down","left","right"]},"amount":{"enum":["small","half","page"],"default":"half"}},"required":["op","action","direction"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"const":"do"},"action":{"const":"submit"},"intent":{"enum":["search","send","form_submit","delete","confirm"]}},"required":["op","action","intent"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"enum":["await","verify"]},
@@ -247,9 +256,11 @@ public enum ProtocolSchema {
     /// with `type` and `oneOf` mutually exclusive on the same node, and every `const` having same-node `type`.
     public static let ptcCompatibleToolsJSON = #"""
 [
-  {"name":"app_control","description":"列出已授权窗口，或选择一个任务窗口（Phase 2 支持区分只读来源窗口与写入目标窗口）。","inputSchema":{"type":"object","properties":{
-    "op":{"type":"string","enum":["list","select"]},
-    "window":{"type":"string","description":"op='select' 时必填（1..64 字符窗口别名）；op='list' 时禁止传入"},
+  {"name":"app_control","description":"列出已授权窗口、选择任务窗口、将授权窗口置顶聚焦，或打开指定应用。","inputSchema":{"type":"object","properties":{
+    "op":{"type":"string","enum":["list","select","focus","open_app"]},
+    "window":{"type":"string","description":"op='select' 必填，op='focus' 可选（1..64 字符窗口别名如 win_123）"},
+    "scope":{"type":"string","description":"op='focus' 可选：已选中的窗口 scope 句柄"},
+    "app":{"type":"string","description":"op='open_app' 时必填：应用名称或 Bundle ID（如 'System Settings'、'Google Chrome'、'Safari'）"},
     "access":{"type":"string","enum":["read","write"],"default":"write","description":"Phase 2 读写权限隔离：read 为只读来源窗口，write 为写入目标窗口"}
   },"required":["op"],"additionalProperties":false}},
   {"name":"observe","description":"查询任务相关控件；提供基线版本时优先返回变化。","inputSchema":{"type":"object","properties":{"scope":{"type":"string","description":"1..64 chars scope handle"},"query":{"type":"string","description":"1..100 chars query"},"since":{"type":"integer","description":"baseline rev >= 1"}},"required":["scope","query"],"additionalProperties":false}},
@@ -269,8 +280,8 @@ public enum ProtocolSchema {
       {"type":"object","properties":{"op":{"type":"string","const":"find_visual"},"vref":{"type":"string","description":"Phase 3 视觉句柄 (如 v1 或 g5)"}},"required":["op","vref"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"type":"string","const":"assert_unique"}},"required":["op"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"type":"string","const":"do"},"action":{"type":"string","const":"open"}},"required":["op","action"],"additionalProperties":false},
-      {"type":"object","properties":{"op":{"type":"string","const":"do"},"action":{"type":"string","const":"click"}},"required":["op","action"],"additionalProperties":false},
-      {"type":"object","properties":{"op":{"type":"string","const":"do"},"action":{"type":"string","const":"fill"},"text":{"type":"string","description":"1..2000 chars"}},"required":["op","action","text"],"additionalProperties":false},
+      {"type":"object","properties":{"op":{"type":"string","const":"do"},"action":{"type":"string","const":"click"},"click_type":{"type":"string","enum":["single","double","right"],"default":"single","description":"点击类型：single（默认）、double（双击）、right（右键）"}},"required":["op","action"],"additionalProperties":false},
+      {"type":"object","properties":{"op":{"type":"string","const":"do"},"action":{"type":"string","const":"fill"},"text":{"type":"string","description":"1..2000 chars"},"replace":{"type":"boolean","default":false,"description":"为 true 时允许覆盖输入框中的已有非空文本"}},"required":["op","action","text"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"type":"string","const":"do"},"action":{"type":"string","const":"scroll"},"direction":{"type":"string","enum":["up","down","left","right"]},"amount":{"type":"string","enum":["small","half","page"],"default":"half"}},"required":["op","action","direction"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"type":"string","const":"do"},"action":{"type":"string","const":"submit"},"intent":{"type":"string","enum":["search","send","form_submit","delete","confirm"]}},"required":["op","action","intent"],"additionalProperties":false},
       {"type":"object","properties":{"op":{"type":"string","enum":["await","verify"]},

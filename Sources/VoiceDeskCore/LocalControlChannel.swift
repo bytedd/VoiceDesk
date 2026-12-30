@@ -13,6 +13,7 @@ public struct ControlCommand: Sendable, Codable {
     public let allowIsolatedSearchSubmit: Bool?
     public let allowVisualCrop: Bool?
     public let requireSideEffectConfirmation: Bool?
+    public let allowDynamicStandardWindows: Bool?
     public let confirmationId: String?
     public let planHash: String?
     public let ttlMs: UInt64?
@@ -28,6 +29,7 @@ public struct ControlCommand: Sendable, Codable {
         allowIsolatedSearchSubmit: Bool? = nil,
         allowVisualCrop: Bool? = nil,
         requireSideEffectConfirmation: Bool? = nil,
+        allowDynamicStandardWindows: Bool? = nil,
         confirmationId: String? = nil,
         planHash: String? = nil,
         ttlMs: UInt64? = nil
@@ -42,6 +44,7 @@ public struct ControlCommand: Sendable, Codable {
         self.allowIsolatedSearchSubmit = allowIsolatedSearchSubmit
         self.allowVisualCrop = allowVisualCrop
         self.requireSideEffectConfirmation = requireSideEffectConfirmation
+        self.allowDynamicStandardWindows = allowDynamicStandardWindows
         self.confirmationId = confirmationId
         self.planHash = planHash
         self.ttlMs = ttlMs
@@ -424,6 +427,7 @@ public final class LocalControlServer: Sendable {
                 allowIsolatedSearchSubmit: cmd.allowIsolatedSearchSubmit ?? false,
                 allowVisualCrop: cmd.allowVisualCrop ?? false,
                 requireSideEffectConfirmation: cmd.requireSideEffectConfirmation ?? false,
+                allowDynamicStandardWindows: cmd.allowDynamicStandardWindows ?? false,
                 ttlMs: cmd.ttlMs ?? 15_000
             )
             confirmationLedger.invalidateAll()

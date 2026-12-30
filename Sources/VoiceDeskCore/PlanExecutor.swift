@@ -258,7 +258,7 @@ public final class PlanExecutor: @unchecked Sendable {
                     return unconfirmedDispatchFailure(plan: plan, state: &state, stepNo: stepNo, detail: "AXPress for open returned an error; effect unconfirmed")
                 }
 
-            case .doClick:
+            case .doClick(let clickType):
                 guard let bound = state.uniqueBound else {
                     return missingBindingReport(plan: plan, state: state, stepNo: stepNo)
                 }
@@ -276,9 +276,9 @@ public final class PlanExecutor: @unchecked Sendable {
                     if let confErr = ensureSideEffectConfirmed(
                         plan: plan, state: &state, stepNo: stepNo, scopeRec: recNow,
                         forceHighRisk: isHighRisk,
-                        actionTypeLabel: isHighRisk ? "高危点击" : "点击控件",
+                        actionTypeLabel: isHighRisk ? "高危点击" : (clickType == .double ? "双击控件" : (clickType == .right ? "右键控件" : "点击控件")),
                         targetSummary: "\(node.snapshot.role) (\(label ?? node.handle))",
-                        actionSummary: "click (AXPress)",
+                        actionSummary: clickType == .single ? "click (AXPress)" : "click (\(clickType.rawValue))",
                         contentPreview: label ?? node.handle,
                         consequence: isHighRisk ? "该按钮可能触发发送、提交、支付或删除等外部副作用，请确认后执行一次。" : "将在已授权窗口中点击该控件一次。",
                         targetHandleForStability: node.handle,
@@ -293,12 +293,12 @@ public final class PlanExecutor: @unchecked Sendable {
                     if let slotErr = acquireSlot(plan: plan, state: state, stepNo: stepNo, windowId: recNow.windowId, requiresWrite: true, searchKey: nil, planId: planId) {
                         return slotErr
                     }
-                    let ok = backend.press(handle: node.handle, scope: plan.scope)
+                    let ok = backend.press(handle: node.handle, scope: plan.scope, clickType: clickType)
                     gate.completeInFlightStep(stepNo)
                     if ok {
                         markDispatched(&state, stepNo: stepNo, planScope: plan.scope)
                     } else {
-                        return unconfirmedDispatchFailure(plan: plan, state: &state, stepNo: stepNo, detail: "AXPress for click failed; effect unconfirmed")
+                        return unconfirmedDispatchFailure(plan: plan, state: &state, stepNo: stepNo, detail: "AXPress/click failed; effect unconfirmed")
                     }
 
                 case .visual(let vRec):
@@ -319,7 +319,7 @@ public final class PlanExecutor: @unchecked Sendable {
                         forceHighRisk: isHighRisk,
                         actionTypeLabel: isHighRisk ? "视觉高危点击" : "视觉点击",
                         targetSummary: "视觉句柄 \(vRec.vref) (\(vRec.text))",
-                        actionSummary: "click (vref \(vRec.vref))",
+                        actionSummary: clickType == .single ? "click (vref \(vRec.vref))" : "click (\(clickType.rawValue), vref \(vRec.vref))",
                         contentPreview: vRec.text,
                         consequence: "将在已验证的视觉区域中心执行一次点击（若窗口移动立即作废）。",
                         targetHandleForStability: nil,
@@ -338,7 +338,7 @@ public final class PlanExecutor: @unchecked Sendable {
                     if let slotErr = acquireSlot(plan: plan, state: state, stepNo: stepNo, windowId: recNow.windowId, requiresWrite: true, searchKey: nil, planId: planId) {
                         return slotErr
                     }
-                    let ok = backend.clickAtScreenPoint(mapped.point)
+                    let ok = backend.clickAtScreenPoint(mapped.point, clickType: clickType)
                     gate.completeInFlightStep(stepNo)
                     if ok {
                         markDispatched(&state, stepNo: stepNo, planScope: plan.scope)
@@ -347,7 +347,7 @@ public final class PlanExecutor: @unchecked Sendable {
                     }
                 }
 
-            case .doFill(let text):
+            case .doFill(let text, let replace):
                 guard case .ax(let bound) = state.uniqueBound else {
                     return missingBindingReport(plan: plan, state: state, stepNo: stepNo)
                 }
@@ -361,8 +361,8 @@ public final class PlanExecutor: @unchecked Sendable {
                     return pre
                 }
                 let liveSnap = backend.readSnapshot(forHandle: bound.handle, scope: plan.scope)
-                if let existing = liveSnap?.value, !existing.isEmpty, existing != text {
-                    return report(plan: plan, state: state, status: .blocked, code: .denied, failedStep: stepNo, detail: "Field already contains a different non-empty draft; refusing to overwrite")
+                if !replace, let existing = liveSnap?.value, !existing.isEmpty, existing != text {
+                    return report(plan: plan, state: state, status: .blocked, code: .denied, failedStep: stepNo, detail: "Field already contains a different non-empty draft; refusing to overwrite (pass replace:true to overwrite)")
                 }
 
                 state.lastActionHandle = bound.handle
@@ -377,11 +377,11 @@ public final class PlanExecutor: @unchecked Sendable {
                 if let confErr = ensureSideEffectConfirmed(
                     plan: plan, state: &state, stepNo: stepNo, scopeRec: recNow,
                     forceHighRisk: false,
-                    actionTypeLabel: "写入文本",
+                    actionTypeLabel: replace ? "覆盖文本" : "写入文本",
                     targetSummary: "\(bound.snapshot.role) (\(bound.snapshot.placeholder ?? bound.handle))",
-                    actionSummary: "fill (写入文本)",
+                    actionSummary: replace ? "fill (覆盖文本)" : "fill (写入文本)",
                     contentPreview: text,
-                    consequence: "将向已授权窗口的空白输入框写入文本，且仅执行一次。",
+                    consequence: replace ? "将覆盖已授权窗口中该输入框的已有文本，且仅执行一次。" : "将向已授权窗口的空白输入框写入文本，且仅执行一次。",
                     targetHandleForStability: bound.handle,
                     targetFrame: targetRect,
                     cancelBox: cancelBox,
@@ -394,7 +394,7 @@ public final class PlanExecutor: @unchecked Sendable {
                 if let slotErr = acquireSlot(plan: plan, state: state, stepNo: stepNo, windowId: recNow.windowId, requiresWrite: true, searchKey: nil, planId: planId) {
                     return slotErr
                 }
-                let ok = backend.setValue(handle: bound.handle, scope: plan.scope, text: text)
+                let ok = backend.setValue(handle: bound.handle, scope: plan.scope, text: text, replaceExisting: replace)
                 gate.completeInFlightStep(stepNo)
                 if ok {
                     markDispatched(&state, stepNo: stepNo, planScope: plan.scope)
@@ -922,6 +922,8 @@ public final class PlanExecutor: @unchecked Sendable {
             windowTitle: winTitle,
             actionTypeLabel: actionTypeLabel,
             targetFrame: targetFrame,
+            targetOwnerPid: scopeRec.ownerPid,
+            targetWindowId: scopeRec.windowId,
             ttlMs: UInt64(confirmTimeoutMs)
         )
         defer { cancelBox.setCurrentWake(nil) }
